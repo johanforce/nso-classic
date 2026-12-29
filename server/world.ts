@@ -1,0 +1,2612 @@
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import type { WebSocket } from 'ws';
+import {
+  TILE_FLAGS,
+  type ActiveEffect,
+  type ChatMessage,
+  type FloatingFxEvent,
+  type ItemDropState,
+  type MapTemplate,
+  type MobRuntimeState,
+  type NpcDialogPayload,
+  type PlayerActionState,
+  type PrivatePlayerData,
+  type PublicPlayerState,
+  type ServerWsMessage,
+} from '../shared/types.ts';
+import { doesMobMatchQuest, getActiveQuestDef, type QuestDef } from '../shared/tasks.ts';
+import { getRarityMeta, isEquippableItemType, rollEquipmentRarity } from '../shared/rarity.ts';
+import {
+  CLASS_SWITCH_SCROLL_ID,
+  CLASS_SWITCH_SCROLL_PRICE,
+  backfillMissingItemOptions,
+  createItemInstance,
+  findGroundY,
+  gameData,
+  getAuthenticOptionsForTemplate,
+  getClassPrimaryColor,
+  getClassStarterWeapon,
+  getClassTemplate,
+  getItemTemplate,
+  getMap,
+  getMobTemplate,
+  getNpcTemplate,
+  getSkillTemplate,
+  getStore,
+  getTileType,
+  getWeaponRequiredClass,
+  isPureSolidWall,
+  isWalkableSurface,
+  isWallBlockingMove,
+  recomputePlayerStats,
+} from './gameData.ts';
+import { getTopPlayers, persistPlayerSnapshot } from './accounts.ts';
+
+const ZONES_PER_MAP = 5;
+const TICK_MS = 100; // 10Hz server authority loop (fast, crisp, low CPU)
+
+interface ClientConn {
+  ws: WebSocket;
+  player: PrivatePlayerData;
+  cooldowns: Map<number, number>;
+  lastMoveSentAt: number;
+  lastHpRegenAt: number;
+  lastEffectTickAt: number;
+  lastWaypointAt: number;
+  lastChatAt: number;
+  deadUntil: number;
+}
+
+// Persisted timed consumable effects (30-min / 3-day food buffs survive refreshes & restarts)
+const EFFECTS_FILE = path.resolve(process.cwd(), 'server', 'data', 'playerEffects.json');
+let persistedEffects: Record<string, ActiveEffect[]> = {};
+let effectsSaveTimer: NodeJS.Timeout | null = null;
+try {
+  if (fs.existsSync(EFFECTS_FILE)) {
+    const parsed = JSON.parse(fs.readFileSync(EFFECTS_FILE, 'utf-8'));
+    if (parsed && typeof parsed === 'object') {
+      persistedEffects = parsed as Record<string, ActiveEffect[]>;
+    }
+  }
+} catch {
+  persistedEffects = {};
+}
+
+function scheduleSavePersistedEffects(): void {
+  if (effectsSaveTimer) return;
+  effectsSaveTimer = setTimeout(() => {
+    effectsSaveTimer = null;
+    try {
+      const now = Date.now();
+      const cleaned: Record<string, ActiveEffect[]> = {};
+      for (const [pid, list] of Object.entries(persistedEffects)) {
+        const alive = (list || []).filter(
+          (e) => e.expiresAt > now && (e.kind === 'food' || e.kind === 'exp_buff' || e.kind === 'boss_aura' || e.expiresAt - now > 5000),
+        );
+        if (alive.length > 0) cleaned[pid] = alive;
+      }
+      persistedEffects = cleaned;
+      fs.writeFileSync(EFFECTS_FILE, JSON.stringify(cleaned));
+    } catch (err) {
+      console.error('Failed saving playerEffects.json:', err);
+    }
+  }, 800);
+}
+
+function getActiveEffects(p: PrivatePlayerData): ActiveEffect[] {
+  if (!Array.isArray(p.activeEffects)) p.activeEffects = [];
+  return p.activeEffects;
+}
+
+function upsertActiveEffect(p: PrivatePlayerData, effect: ActiveEffect): void {
+  const list = getActiveEffects(p).filter((e) => e.id !== effect.id && e.expiresAt > Date.now());
+  list.push(effect);
+  p.activeEffects = list;
+  if (effect.kind === 'food' || effect.kind === 'exp_buff' || effect.kind === 'boss_aura') {
+    persistedEffects[p.id] = list.filter((e) => e.kind === 'food' || e.kind === 'exp_buff' || e.kind === 'boss_aura');
+    scheduleSavePersistedEffects();
+  }
+}
+
+function loadPersistedEffectsForPlayer(p: PrivatePlayerData): void {
+  const now = Date.now();
+  const saved = (persistedEffects[p.id] ?? []).filter((e) => e.expiresAt > now);
+  p.activeEffects = saved;
+  const auraEff = saved.find((e) => e.kind === 'boss_aura');
+  if (auraEff) {
+    p.bossAura = auraEff.id === 'boss_aura_red' ? 'red' : 'gold';
+  }
+  if (saved.length > 0) {
+    persistedEffects[p.id] = saved;
+  } else {
+    delete persistedEffects[p.id];
+  }
+}
+
+interface ConsumableSpec {
+  kind: 'hp_instant' | 'mp_instant' | 'food';
+  hpPerTick: number;
+  mpPerTick: number;
+  instantHp?: number;
+  instantMp?: number;
+  durationMs: number;
+}
+
+const MINUTE = 60 * 1000;
+const DAY = 24 * 60 * MINUTE;
+
+// Authentic values matching classic NSO: HP & MP potions heal instantly; Food grants timed regen + countdown!
+const CONSUMABLE_SPECS: Record<number, ConsumableSpec> = {
+  // HP Potions (full total heal in 1 crisp burst: 6 ticks x per-tick amount)
+  13: { kind: 'hp_instant', hpPerTick: 0, mpPerTick: 0, instantHp: 150, durationMs: 0 },
+  14: { kind: 'hp_instant', hpPerTick: 0, mpPerTick: 0, instantHp: 540, durationMs: 0 },
+  15: { kind: 'hp_instant', hpPerTick: 0, mpPerTick: 0, instantHp: 1380, durationMs: 0 },
+  16: { kind: 'hp_instant', hpPerTick: 0, mpPerTick: 0, instantHp: 2400, durationMs: 0 },
+  17: { kind: 'hp_instant', hpPerTick: 0, mpPerTick: 0, instantHp: 3900, durationMs: 0 },
+  565: { kind: 'hp_instant', hpPerTick: 0, mpPerTick: 0, instantHp: 9000, durationMs: 0 },
+  // MP Potions (instant restore)
+  18: { kind: 'mp_instant', hpPerTick: 0, mpPerTick: 0, instantMp: 150, durationMs: 0 },
+  19: { kind: 'mp_instant', hpPerTick: 0, mpPerTick: 0, instantMp: 500, durationMs: 0 },
+  20: { kind: 'mp_instant', hpPerTick: 0, mpPerTick: 0, instantMp: 1000, durationMs: 0 },
+  21: { kind: 'mp_instant', hpPerTick: 0, mpPerTick: 0, instantMp: 2000, durationMs: 0 },
+  22: { kind: 'mp_instant', hpPerTick: 0, mpPerTick: 0, instantMp: 3500, durationMs: 0 },
+  566: { kind: 'mp_instant', hpPerTick: 0, mpPerTick: 0, instantMp: 5000, durationMs: 0 },
+  // Food (every 0.5s HP & MP regen for 30 minutes or 3 days)
+  23: { kind: 'food', hpPerTick: 3, mpPerTick: 3, instantHp: 3, instantMp: 3, durationMs: 30 * MINUTE },
+  24: { kind: 'food', hpPerTick: 20, mpPerTick: 20, instantHp: 20, instantMp: 20, durationMs: 30 * MINUTE },
+  25: { kind: 'food', hpPerTick: 30, mpPerTick: 30, instantHp: 30, instantMp: 30, durationMs: 30 * MINUTE },
+  26: { kind: 'food', hpPerTick: 40, mpPerTick: 40, instantHp: 40, instantMp: 40, durationMs: 30 * MINUTE },
+  27: { kind: 'food', hpPerTick: 50, mpPerTick: 50, instantHp: 50, instantMp: 50, durationMs: 30 * MINUTE },
+  29: { kind: 'food', hpPerTick: 60, mpPerTick: 60, instantHp: 60, instantMp: 60, durationMs: 30 * MINUTE },
+  30: { kind: 'food', hpPerTick: 60, mpPerTick: 60, instantHp: 60, instantMp: 60, durationMs: 3 * DAY },
+  249: { kind: 'food', hpPerTick: 40, mpPerTick: 40, instantHp: 40, instantMp: 40, durationMs: 3 * DAY },
+  250: { kind: 'food', hpPerTick: 50, mpPerTick: 50, instantHp: 50, instantMp: 50, durationMs: 3 * DAY },
+};
+
+function formatDurationVi(ms: number): string {
+  const sec = Math.max(0, Math.round(ms / 1000));
+  if (sec >= 86400) return `${Math.round(sec / 86400)} ngày`;
+  if (sec >= 60) return `${Math.round(sec / 60)} phút`;
+  return `${sec} giây`;
+}
+
+function getSafeWaypointSpawn(destMap: MapTemplate, goX: number, goY: number): { x: number; y: number } {
+  const maxX = destMap.tmw * destMap.tileSize - 36;
+  const maxY = destMap.tmh * destMap.tileSize - 24;
+  let sx = Math.max(24, Math.min(maxX, goX));
+  let sy = Math.max(24, Math.min(maxY, goY));
+
+  // Push spawn clearly outside any return waypoint so players NEVER bounce back to the previous map
+  for (const rwp of destMap.waypoints) {
+    const padX = 28;
+    const padY = 34;
+    const inside =
+      sx >= rwp.minX - padX &&
+      sx <= rwp.maxX + padX &&
+      sy >= rwp.minY - padY &&
+      sy <= rwp.maxY + padY;
+    if (!inside) continue;
+
+    const mapMidX = (destMap.tmw * destMap.tileSize) / 2;
+    const wpMidX = (rwp.minX + rwp.maxX) / 2;
+    if (rwp.maxX - rwp.minX <= 48) {
+      // Vertical side portal (left or right edge) -> place clearly inside safe buffer (padX=18)
+      if (wpMidX < mapMidX) {
+        sx = Math.min(maxX, rwp.maxX + 48);
+      } else {
+        sx = Math.max(24, rwp.minX - 48);
+      }
+    } else {
+      // Horizontal top/bottom portal -> clear vertical buffer (padY=26)
+      if (rwp.minY <= 48) {
+        sy = Math.min(maxY, rwp.maxY + 62);
+      } else {
+        sy = Math.max(24, rwp.minY - 62);
+      }
+      sx = Math.min(maxX, Math.max(24, wpMidX < mapMidX ? rwp.maxX + 48 : rwp.minX - 48));
+    }
+  }
+  return { x: sx, y: sy };
+}
+
+interface ZoneState {
+  mapId: number;
+  zoneId: number;
+  map: MapTemplate;
+  players: Map<string, ClientConn>;
+  mobs: Map<string, MobRuntimeState>;
+  mobRespawnAt: Map<string, number>;
+  drops: Map<string, ItemDropState>;
+}
+
+const zones = new Map<string, ZoneState>();
+const allClients = new Map<string, ClientConn>();
+
+function zoneKey(mapId: number, zoneId: number): string {
+  return `${mapId}:${zoneId}`;
+}
+
+function toPublicPlayer(p: PrivatePlayerData): PublicPlayerState {
+  return {
+    id: p.id,
+    name: p.name,
+    gender: p.gender,
+    hair: p.hair,
+    classId: p.classId,
+    level: p.level,
+    x: p.x,
+    y: p.y,
+    vx: p.vx,
+    vy: p.vy,
+    dir: p.dir,
+    state: p.state,
+    hp: p.hp,
+    maxHp: p.maxHp,
+    mp: p.mp,
+    maxMp: p.maxMp,
+    weaponTemplateId: p.weaponTemplateId,
+    weaponUpgrade: p.weaponUpgrade,
+    hatTemplateId: p.hatTemplateId,
+    armorTemplateId: p.armorTemplateId,
+    maskTemplateId: p.maskTemplateId ?? null,
+    petTemplateId: p.petTemplateId ?? null,
+    buffActiveUntil: p.buffActiveUntil,
+    bossAura: p.bossAura ?? null,
+    lastSkillId: p.lastSkillId,
+    lastAttackAt: p.lastAttackAt,
+  };
+}
+
+function send(ws: WebSocket, msg: ServerWsMessage): void {
+  if (ws.readyState === 1 /* OPEN */) {
+    ws.send(JSON.stringify(msg));
+  }
+}
+
+function broadcastZone(zone: ZoneState, msg: ServerWsMessage, excludePlayerId?: string): void {
+  const payload = JSON.stringify(msg);
+  for (const conn of zone.players.values()) {
+    if (excludePlayerId && conn.player.id === excludePlayerId) continue;
+    if (conn.ws.readyState === 1) {
+      conn.ws.send(payload);
+    }
+  }
+}
+
+function broadcastWorld(msg: ServerWsMessage): void {
+  const payload = JSON.stringify(msg);
+  for (const conn of allClients.values()) {
+    if (conn.ws.readyState === 1) {
+      conn.ws.send(payload);
+    }
+  }
+}
+
+function getOrCreateZone(mapId: number, zoneId: number): ZoneState | null {
+  const safeZone = Math.max(0, Math.min(ZONES_PER_MAP - 1, Math.floor(zoneId)));
+  const key = zoneKey(mapId, safeZone);
+  const existing = zones.get(key);
+  if (existing) return existing;
+
+  const map = getMap(mapId);
+  if (!map) return null;
+
+  const BOSS_HP_BY_TEMPLATE: Record<number, number> = {
+    7: 420000,     // Quỷ Nhãn Vương (Lv.45, ★)
+    166: 650000,   // Sơn Tinh (Lv.50, ★)
+    167: 900000,   // Thủy Tinh (Lv.55, ★)
+    17: 1350000,   // Kiếm Quỷ Băng Giá (Lv.65, ★★)
+    140: 1950000,  // Tử Lôi Diệu Thiên Long (Lv.75, ★★)
+    141: 2600000,  // Hỏa Kỳ Lân (Lv.85, ★★)
+    219: 3200000,  // Băng Ma Quỷ Vương (Lv.92, ★★)
+    218: 4000000,  // Tướng giặc (Lv.100, ★★ Supreme World Raid Boss)
+  };
+  const mobs = new Map<string, MobRuntimeState>();
+  for (const spawn of map.mobs) {
+    const tpl = getMobTemplate(spawn.templateId);
+    if (!tpl) continue;
+    const isBoss = spawn.levelBoss > 0;
+    const bossMult = isBoss ? (spawn.levelBoss === 2 ? 8 : 4) : 1;
+    const maxHp =
+      BOSS_HP_BY_TEMPLATE[spawn.templateId] ??
+      Math.max(
+        80,
+        Math.round((spawn.templateId === 0 ? 320 : Math.max(Math.min(tpl.hp, 15000), spawn.level * 145)) * bossMult),
+      );
+    let groundY = spawn.y;
+    if (!tpl.flying) {
+      const spawnTx = Math.max(0, Math.min(map.tmw - 1, Math.floor(spawn.x / map.tileSize)));
+      const spawnTy = Math.max(0, Math.min(map.tmh - 1, Math.floor(spawn.y / map.tileSize)));
+      const under = getTileType(map, spawnTx, spawnTy);
+      const above = spawnTy > 0 ? getTileType(map, spawnTx, spawnTy - 1) : 0;
+      const onValidFloor = isWalkableSurface(under) && !isPureSolidWall(above);
+      groundY = onValidFloor ? spawnTy * map.tileSize : findGroundY(map, spawn.x, Math.max(0, spawn.y - 8));
+    }
+    const mobId = `m_${mapId}_${safeZone}_${spawn.spawnId}`;
+    mobs.set(mobId, {
+      id: mobId,
+      spawnId: spawn.spawnId,
+      templateId: spawn.templateId,
+      level: Math.max(1, spawn.level),
+      levelBoss: spawn.levelBoss,
+      x: spawn.x,
+      y: groundY,
+      homeX: spawn.x,
+      homeY: groundY,
+      dir: Math.random() > 0.5 ? 1 : -1,
+      hp: maxHp,
+      maxHp,
+      alive: true,
+      hurtAt: 0,
+      attackAt: 0,
+      targetPlayerId: null,
+    });
+  }
+
+  const z: ZoneState = {
+    mapId,
+    zoneId: safeZone,
+    map,
+    players: new Map(),
+    mobs,
+    mobRespawnAt: new Map(),
+    drops: new Map(),
+  };
+  zones.set(key, z);
+  return z;
+}
+
+function getZoneCounts(mapId: number): number[] {
+  const counts: number[] = [];
+  for (let i = 0; i < ZONES_PER_MAP; i++) {
+    const z = zones.get(zoneKey(mapId, i));
+    counts.push(z ? z.players.size : 0);
+  }
+  return counts;
+}
+
+function emitFx(zone: ZoneState, fx: Omit<FloatingFxEvent, 'id' | 'timestamp'>): void {
+  broadcastZone(zone, {
+    type: 'fx',
+    fx: {
+      ...fx,
+      id: `fx_${crypto.randomBytes(4).toString('hex')}`,
+      timestamp: Date.now(),
+    },
+  });
+}
+
+function addItemToBag(
+  player: PrivatePlayerData,
+  templateId: number,
+  qty: number,
+  opts?: { upgrade?: number; sys?: number; rarity?: number; options?: Array<{ id: number; param: number }> },
+): boolean {
+  const tpl = getItemTemplate(templateId);
+  if (!tpl) return false;
+  if (tpl.isUpToUp && !opts?.upgrade) {
+    const existing = player.bag.find((i) => i.templateId === templateId && i.upgrade === 0);
+    if (existing) {
+      existing.quantity += qty;
+      return true;
+    }
+  }
+  if (player.bag.length >= 42) return false;
+  let finalOptions = opts?.options ?? [];
+  let finalSys = opts?.sys ?? 0;
+  if (isEquippableItemType(tpl.type) && finalOptions.length === 0) {
+    const auth = getAuthenticOptionsForTemplate(templateId);
+    finalOptions = auth.options;
+    if (!finalSys) finalSys = auth.sys;
+  }
+  const finalRarity = isEquippableItemType(tpl.type) ? (opts?.rarity ?? 0) : 0;
+  player.bag.push(createItemInstance(templateId, qty, opts?.upgrade ?? 0, finalOptions, finalSys, false, finalRarity));
+  return true;
+}
+
+function gainExp(conn: ClientConn, zone: ZoneState, amount: number): void {
+  const p = conn.player;
+  const now = Date.now();
+  const expBuffMult = getActiveEffects(p)
+    .filter((e) => e.kind === 'exp_buff' && e.expiresAt > now)
+    .reduce((acc, e) => Math.max(acc, e.expMult ?? 1), 1);
+  p.exp += Math.max(1, Math.round(amount * expBuffMult));
+  let leveled = false;
+  let safety = 0;
+  // Unlimited leveling — no level cap!
+  while (p.exp >= p.expToNext && safety < 100) {
+    safety += 1;
+    p.exp -= p.expToNext;
+    p.level += 1;
+    p.potentialPoints += 5;
+    p.skillPoints += 1;
+    leveled = true;
+    recomputePlayerStats(p);
+    p.hp = p.maxHp;
+    p.mp = p.maxMp;
+  }
+  if (leveled) {
+    emitFx(zone, { kind: 'levelup', x: p.x, y: p.y - 36, text: `Cấp ${p.level}!` });
+    send(conn.ws, {
+      type: 'toast',
+      tone: 'success',
+      text: `Chúc mừng! Bạn đã đạt cấp ${p.level} (+5 Tiềm năng, +1 Kỹ năng).`,
+    });
+    broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+    checkAutoQuestCompletion(conn);
+  }
+  send(conn.ws, { type: 'player:self', player: p });
+  persistPlayerSnapshot(p);
+}
+
+function advanceTaskOnMobKill(conn: ClientConn, mobTemplateId: number, mobLevel: number): void {
+  const p = conn.player;
+  const quest = getActiveQuestDef(p.task.taskId);
+  if (!doesMobMatchQuest(quest, mobTemplateId, mobLevel)) return;
+
+  p.task.count += 1;
+  if (p.task.count >= quest.requiredCount) {
+    completeCurrentTask(conn, quest.rewardYen, quest.rewardExp);
+  } else {
+    send(conn.ws, {
+      type: 'toast',
+      tone: 'info',
+      text: `${quest.name}: ${p.task.count}/${quest.requiredCount}`,
+    });
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+  }
+}
+
+function completeCurrentTask(conn: ClientConn, rewardYen: number, rewardExp: number): void {
+  const p = conn.player;
+  if (!p.task.completedIds.includes(p.task.taskId)) {
+    p.task.completedIds.push(p.task.taskId);
+  }
+  p.yen += rewardYen;
+  p.task.taskId += 1;
+  p.task.step = 0;
+  p.task.count = 0;
+  send(conn.ws, {
+    type: 'toast',
+    tone: 'success',
+    text: `Hoàn thành nhiệm vụ! Nhận ${rewardYen.toLocaleString('vi-VN')} Yên & ${rewardExp.toLocaleString('vi-VN')} EXP.`,
+  });
+  const zone = zones.get(zoneKey(p.mapId, p.zoneId));
+  if (zone) {
+    gainExp(conn, zone, rewardExp);
+  } else {
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+  }
+  checkAutoQuestCompletion(conn);
+}
+
+let autoQuestDepth = 0;
+function checkAutoQuestCompletion(conn: ClientConn): void {
+  if (autoQuestDepth >= 12) return;
+  const p = conn.player;
+  const q = getActiveQuestDef(p.task.taskId);
+  const qt = q.questType ?? 'mob';
+  let met = false;
+  if (qt === 'enroll' && p.classId !== 0) met = true;
+  else if (qt === 'level' && q.requiredLevel !== undefined && p.level >= q.requiredLevel) met = true;
+  else if (qt === 'visit_map' && q.targetMapId !== undefined && p.mapId === q.targetMapId) met = true;
+
+  if (!met) return;
+  autoQuestDepth += 1;
+  try {
+    completeCurrentTask(conn, q.rewardYen, q.rewardExp);
+  } finally {
+    autoQuestDepth -= 1;
+  }
+}
+
+function grantNpcQuestAssist(conn: ClientConn, zone: ZoneState, q: QuestDef): void {
+  const assist = q.npcAssist;
+  if (!assist) return;
+  const p = conn.player;
+  const now = Date.now();
+  if (assist.healFull) {
+    p.hp = p.maxHp;
+    p.mp = p.maxMp;
+    emitFx(zone, { kind: 'heal', x: p.x, y: p.y - 36, text: 'Hồi đầy HP/MP!' });
+  }
+  if (assist.itemId !== undefined && (assist.itemQty ?? 1) > 0) {
+    addItemToBag(p, assist.itemId, assist.itemQty ?? 1);
+  }
+  if (assist.bonusItemId !== undefined && (assist.bonusItemQty ?? 1) > 0) {
+    addItemToBag(p, assist.bonusItemId, assist.bonusItemQty ?? 1);
+  }
+  if (assist.expBuffMin && assist.expBuffMin > 0) {
+    const ms = assist.expBuffMin * 60 * 1000;
+    const prev = getActiveEffects(p).find((e) => e.id === 'exp_x2' && e.expiresAt > now);
+    const expiresAt = (prev ? prev.expiresAt : now) + ms;
+    upsertActiveEffect(p, {
+      id: 'exp_x2',
+      kind: 'exp_buff',
+      name: 'Chúc Phúc x2 EXP',
+      iconId: 248,
+      hpPerTick: 0,
+      mpPerTick: 0,
+      expMult: 2,
+      startedAt: now,
+      expiresAt,
+      durationMs: expiresAt - now,
+    });
+    emitFx(zone, { kind: 'exp', x: p.x, y: p.y - 44, text: `x2 EXP (${assist.expBuffMin}p)` });
+  }
+  if (assist.atkBuffMin && assist.atkBuffMin > 0) {
+    const ms = assist.atkBuffMin * 60 * 1000;
+    p.buffActiveUntil = Math.max(p.buffActiveUntil || 0, now + ms);
+    upsertActiveEffect(p, {
+      id: 'npc_atk_buff',
+      kind: 'buff',
+      name: 'Trợ Lực Ninja (+20% Công)',
+      iconId: 493,
+      hpPerTick: 0,
+      mpPerTick: 0,
+      atkMult: 1.2,
+      startedAt: now,
+      expiresAt: now + ms,
+      durationMs: ms,
+    });
+    recomputePlayerStats(p);
+    broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+  }
+  send(conn.ws, {
+    type: 'toast',
+    tone: 'success',
+    text: `🎁 Trợ giúp từ NPC: ${assist.label}!`,
+  });
+}
+
+function joinZone(conn: ClientConn, mapId: number, zoneId: number, spawnX?: number, spawnY?: number): void {
+  const oldZone = zones.get(zoneKey(conn.player.mapId, conn.player.zoneId));
+  if (oldZone && oldZone.players.has(conn.player.id)) {
+    oldZone.players.delete(conn.player.id);
+    broadcastZone(oldZone, { type: 'player:leave', playerId: conn.player.id });
+  }
+
+  const targetZone = getOrCreateZone(mapId, zoneId) ?? getOrCreateZone(22, 0)!;
+  conn.player.mapId = targetZone.mapId;
+  conn.player.zoneId = targetZone.zoneId;
+
+  const px = spawnX !== undefined ? Math.max(24, Math.min(targetZone.map.tmw * 24 - 24, spawnX)) : targetZone.map.spawnX;
+  const py = spawnY !== undefined ? Math.max(24, Math.min(targetZone.map.tmh * 24 - 24, spawnY)) : targetZone.map.spawnY;
+  conn.player.x = px;
+  conn.player.y = findGroundY(targetZone.map, px, Math.max(0, py - 16));
+  conn.player.vx = 0;
+  conn.player.vy = 0;
+  conn.player.state = 'stand';
+
+  targetZone.players.set(conn.player.id, conn);
+
+  send(conn.ws, {
+    type: 'map:init',
+    map: targetZone.map,
+    zoneId: targetZone.zoneId,
+    zoneCounts: getZoneCounts(targetZone.mapId),
+    players: Array.from(targetZone.players.values()).map((c) => toPublicPlayer(c.player)),
+    mobs: Array.from(targetZone.mobs.values()),
+    drops: Array.from(targetZone.drops.values()),
+    self: conn.player,
+  });
+  checkAutoQuestCompletion(conn);
+
+  broadcastZone(targetZone, { type: 'player:join', player: toPublicPlayer(conn.player) }, conn.player.id);
+  persistPlayerSnapshot(conn.player);
+}
+
+export function registerClient(ws: WebSocket, player: PrivatePlayerData): void {
+  // Kick duplicate connection for same playerId cleanly
+  const prev = allClients.get(player.id);
+  if (prev && prev.ws !== ws) {
+    try {
+      prev.ws.close(1000, 'Logged in elsewhere');
+    } catch {
+      // ignore
+    }
+  }
+
+  const backfilled = backfillMissingItemOptions(player);
+  recomputePlayerStats(player);
+  loadPersistedEffectsForPlayer(player);
+  if (backfilled) persistPlayerSnapshot(player);
+  if (player.hp <= 0) player.hp = player.maxHp;
+
+  const conn: ClientConn = {
+    ws,
+    player,
+    cooldowns: new Map(),
+    lastMoveSentAt: 0,
+    lastHpRegenAt: Date.now(),
+    lastEffectTickAt: Date.now(),
+    lastWaypointAt: Date.now(),
+    lastChatAt: 0,
+    deadUntil: 0,
+  };
+  allClients.set(player.id, conn);
+
+  send(ws, { type: 'auth:ok', player });
+  joinZone(conn, player.mapId, player.zoneId, player.x, player.y);
+
+  send(ws, {
+    type: 'chat',
+    msg: {
+      id: `sys_${Date.now()}`,
+      channel: 'system',
+      senderId: 'system',
+      senderName: 'Hệ thống',
+      text: `Chào mừng ${player.name} đến với Ninja School Online! Dùng A/D hoặc ←/→ di chuyển, W/↑/Space nhảy, J/Enter đánh, 1-5 tung chiêu, E nói chuyện NPC.`,
+      timestamp: Date.now(),
+    },
+  });
+}
+
+export function unregisterClient(playerId: string, ws: WebSocket): void {
+  const conn = allClients.get(playerId);
+  if (!conn || conn.ws !== ws) return;
+  allClients.delete(playerId);
+  const zone = zones.get(zoneKey(conn.player.mapId, conn.player.zoneId));
+  if (zone) {
+    zone.players.delete(playerId);
+    broadcastZone(zone, { type: 'player:leave', playerId });
+  }
+  persistPlayerSnapshot(conn.player);
+}
+
+export function handleClientMessage(playerId: string, rawPayload: string): void {
+  const conn = allClients.get(playerId);
+  if (!conn) return;
+
+  let msg: Record<string, unknown>;
+  try {
+    msg = JSON.parse(rawPayload) as Record<string, unknown>;
+  } catch {
+    return;
+  }
+
+  const type = String(msg.type || '');
+  const p = conn.player;
+  const zone = zones.get(zoneKey(p.mapId, p.zoneId));
+  if (!zone && type !== 'ping') return;
+
+  switch (type) {
+    case 'ping':
+      send(conn.ws, { type: 'pong', ts: Number(msg.ts) || Date.now() });
+      break;
+
+    case 'move': {
+      if (p.hp <= 0 || !zone) return;
+      const now = Date.now();
+      if (now - conn.lastMoveSentAt < 25) return;
+      conn.lastMoveSentAt = now;
+
+      const nx = Number(msg.x);
+      const ny = Number(msg.y);
+      const nvx = Number(msg.vx) || 0;
+      const nvy = Number(msg.vy) || 0;
+      const ndir = Number(msg.dir) < 0 ? -1 : 1;
+      const allowedStates: PlayerActionState[] = ['stand', 'run', 'jump', 'fall', 'attack'];
+      const nstate = allowedStates.includes(msg.state as PlayerActionState) ? (msg.state as PlayerActionState) : 'stand';
+
+      if (!Number.isFinite(nx) || !Number.isFinite(ny)) return;
+      const maxX = zone.map.tmw * zone.map.tileSize - 12;
+      const maxY = zone.map.tmh * zone.map.tileSize;
+      // Basic anti-teleport clamp
+      const dx = nx - p.x;
+      const dy = ny - p.y;
+      if (Math.hypot(dx, dy) > 420) {
+        send(conn.ws, { type: 'player:self', player: p });
+        return;
+      }
+
+      const clampedNx = Math.max(12, Math.min(maxX, nx));
+      const clampedNy = Math.max(12, Math.min(maxY, ny));
+      const moveDir = clampedNx > p.x ? 1 : clampedNx < p.x ? -1 : 0;
+      const checkTx = Math.floor(clampedNx / zone.map.tileSize);
+      const checkWaistTy = Math.floor((clampedNy - 12) / zone.map.tileSize);
+      const insidePortal = zone.map.waypoints.some(
+        (wp) =>
+          clampedNx >= wp.minX - 18 &&
+          clampedNx <= wp.maxX + 18 &&
+          clampedNy >= wp.minY - 26 &&
+          clampedNy <= wp.maxY + 26,
+      );
+      const hitsSolidWall =
+        moveDir !== 0 &&
+        !insidePortal &&
+        isWallBlockingMove(getTileType(zone.map, checkTx, checkWaistTy), moveDir);
+
+      p.x = hitsSolidWall ? p.x : clampedNx;
+      p.y = clampedNy;
+      p.vx = Math.max(-400, Math.min(400, nvx));
+      p.vy = Math.max(-700, Math.min(700, nvy));
+      p.dir = ndir;
+      p.state = nstate;
+
+      // Auto-pickup drops when player runs/walks directly over them (after initial pop bounce)
+      if (p.hp > 0 && zone.drops.size > 0) {
+        const nowMove = Date.now();
+        for (const [dropId, drop] of Array.from(zone.drops.entries())) {
+          const minAge = drop.droppedByPlayer ? 2500 : 420;
+          if (nowMove - drop.createdAt < minAge) continue;
+          if (Math.abs(drop.x - p.x) <= 34 && Math.abs(drop.y - p.y) <= 46) {
+            collectDrop(conn, zone, dropId, true);
+          }
+        }
+      }
+
+      broadcastZone(
+        zone,
+        {
+          type: 'player:moved',
+          playerId: p.id,
+          x: p.x,
+          y: p.y,
+          vx: p.vx,
+          vy: p.vy,
+          dir: p.dir,
+          state: p.state,
+        },
+        p.id,
+      );
+      break;
+    }
+
+    case 'attack': {
+      if (!zone || p.hp <= 0) return;
+      handleAttack(conn, zone, Number(msg.skillTemplateId) || 0, typeof msg.targetMobId === 'string' ? msg.targetMobId : null);
+      break;
+    }
+
+    case 'waypoint': {
+      if (!zone) return;
+      const nowWp = Date.now();
+      if (nowWp - conn.lastWaypointAt < 1200) return;
+      const targetMapId = Number(msg.targetMapId);
+      const wp = zone.map.waypoints.find((w) => w.targetMapId === targetMapId);
+      if (wp) {
+        const destMap = getMap(wp.targetMapId);
+        const safe = destMap ? getSafeWaypointSpawn(destMap, wp.goX, wp.goY) : { x: wp.goX, y: wp.goY };
+        conn.lastWaypointAt = nowWp;
+        joinZone(conn, wp.targetMapId, p.zoneId, safe.x, safe.y);
+      }
+      break;
+    }
+
+    case 'travel': {
+      const targetMapId = Number(msg.mapId);
+      const destMap = getMap(targetMapId);
+      if (destMap) {
+        if (destMap.locked) {
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'warn',
+            text: `${destMap.name} đang tạm khóa — hãy hoàn thành phó bản để mở!`,
+          });
+          return;
+        }
+        joinZone(conn, targetMapId, p.zoneId);
+        send(conn.ws, {
+          type: 'toast',
+          tone: destMap.isBossArena ? 'warn' : 'info',
+          text: destMap.isBossArena
+            ? `Đã tiến vào ${destMap.name}! Hãy cẩn trọng trước sức mạnh của Boss.`
+            : `Đã đến ${destMap.name}.`,
+        });
+      }
+      break;
+    }
+
+    case 'zone:switch': {
+      if (!zone) return;
+      const nextZone = Number(msg.zoneId);
+      if (Number.isInteger(nextZone) && nextZone >= 0 && nextZone < ZONES_PER_MAP && nextZone !== p.zoneId) {
+        joinZone(conn, p.mapId, nextZone, p.x, p.y);
+      }
+      break;
+    }
+
+    case 'pickup': {
+      if (!zone || p.hp <= 0) return;
+      const dropId = String(msg.dropId || '');
+      collectDrop(conn, zone, dropId, false);
+      break;
+    }
+
+    case 'item:use': {
+      if (!zone) return;
+      const uid = String(msg.uid || '');
+      const idx = p.bag.findIndex((i) => i.uid === uid);
+      if (idx === -1) return;
+      const inst = p.bag[idx];
+      const tpl = getItemTemplate(inst.templateId);
+      if (!tpl) return;
+
+      if (isEquippableItemType(tpl.type)) {
+        // Enforce 1-to-1 weapon ↔ class restriction
+        if (tpl.type === 1) {
+          const reqClass = getWeaponRequiredClass(tpl.id);
+          if (reqClass > 0 && p.classId !== reqClass) {
+            const reqName = getClassTemplate(reqClass)?.name ?? 'môn phái khác';
+            const myName = getClassTemplate(p.classId)?.name ?? 'Chưa nhập học';
+            send(conn.ws, {
+              type: 'toast',
+              tone: 'warn',
+              text: `${tpl.name} chỉ dành cho ${reqName}! Hiện bạn là ${myName}.`,
+            });
+            return;
+          }
+        }
+        // Equip item
+        const slotKey = String(tpl.type);
+        const prevEquip = p.equipment[slotKey];
+        p.equipment[slotKey] = inst;
+        p.bag.splice(idx, 1);
+        if (prevEquip) {
+          p.bag.push(prevEquip);
+        }
+        recomputePlayerStats(p);
+        broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+        send(conn.ws, { type: 'player:self', player: p });
+        send(conn.ws, { type: 'toast', tone: 'success', text: `Đã trang bị ${tpl.name}.` });
+        persistPlayerSnapshot(p);
+      } else if (tpl.type === 16 || tpl.type === 17 || tpl.type === 18) {
+        useConsumableItem(conn, zone, idx, tpl);
+      } else if (tpl.type === 27) {
+        useSpecialItem(conn, zone, idx, tpl);
+      }
+      break;
+    }
+
+    case 'item:unequip': {
+      if (!zone) return;
+      const slot = String(msg.slot || '');
+      const inst = p.equipment[slot];
+      if (!inst) return;
+      if (p.bag.length >= 42) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: 'Hành trang đã đầy!' });
+        return;
+      }
+      p.equipment[slot] = null;
+      p.bag.push(inst);
+      recomputePlayerStats(p);
+      broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+      send(conn.ws, { type: 'player:self', player: p });
+      persistPlayerSnapshot(p);
+      break;
+    }
+
+    case 'item:sell': {
+      const uid = String(msg.uid || '');
+      const idx = p.bag.findIndex((i) => i.uid === uid);
+      if (idx === -1) return;
+      const inst = p.bag[idx];
+      const tpl = getItemTemplate(inst.templateId);
+      const unitPrice = tpl ? Math.max(20, tpl.level * 35 + inst.upgrade * 120) : 20;
+      const gained = unitPrice * inst.quantity;
+      p.bag.splice(idx, 1);
+      p.yen += gained;
+      send(conn.ws, { type: 'player:self', player: p });
+      send(conn.ws, { type: 'toast', tone: 'success', text: `Đã bán nhận +${gained} Yên.` });
+      persistPlayerSnapshot(p);
+      break;
+    }
+
+    case 'item:drop': {
+      if (!zone || p.hp <= 0) return;
+      const uid = String(msg.uid || '');
+      const idx = p.bag.findIndex((i) => i.uid === uid);
+      if (idx === -1) return;
+      const inst = p.bag[idx];
+      const tpl = getItemTemplate(inst.templateId);
+      if (!tpl) return;
+      p.bag.splice(idx, 1);
+      const dropX = p.x + p.dir * 28;
+      addDrop(zone, inst.templateId, inst.quantity, dropX, p.y, null, Date.now(), inst.rarity ?? 0, {
+        upgrade: inst.upgrade,
+        options: inst.options,
+        sys: inst.sys,
+        droppedByPlayer: true,
+      });
+      const rTag = isEquippableItemType(tpl.type) && (inst.rarity ?? 0) > 0 ? `[${getRarityMeta(inst.rarity).label}] ` : '';
+      const upTag = inst.upgrade > 0 ? ` +${inst.upgrade}` : '';
+      send(conn.ws, { type: 'player:self', player: p });
+      send(conn.ws, {
+        type: 'toast',
+        tone: 'info',
+        text: `Đã ném ${inst.quantity}x ${rTag}${tpl.name}${upTag} ra đất (mọi người đều có thể nhặt).`,
+      });
+      persistPlayerSnapshot(p);
+      break;
+    }
+
+    case 'potion:quick': {
+      if (!zone || p.hp <= 0) return;
+      const kind = msg.kind === 'mp' ? 17 : 16;
+      const idx = p.bag.findIndex((i) => getItemTemplate(i.templateId)?.type === kind);
+      if (idx === -1) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: kind === 16 ? 'Hết bình HP!' : 'Hết bình MP!' });
+        return;
+      }
+      const inst = p.bag[idx];
+      const tpl = getItemTemplate(inst.templateId)!;
+      useConsumableItem(conn, zone, idx, tpl);
+      break;
+    }
+
+    case 'shop:buy': {
+      const storeType = Number(msg.storeType);
+      const templateId = Number(msg.templateId);
+      const qty = Math.max(1, Math.min(50, Math.floor(Number(msg.quantity) || 1)));
+      const store = getStore(storeType);
+      const entry = store.find((e) => e.templateId === templateId);
+      if (!entry) return;
+      const unitYen = entry.yen > 0 ? entry.yen : entry.coin > 0 ? entry.coin : 200;
+      const totalCost = unitYen * qty;
+      if (p.yen < totalCost) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: `Không đủ Yên! Cần ${totalCost.toLocaleString('vi-VN')} Yên.` });
+        return;
+      }
+      const ok = addItemToBag(p, entry.templateId, qty, { options: entry.options, sys: entry.sys });
+      if (!ok) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: 'Hành trang đã đầy!' });
+        return;
+      }
+      p.yen -= totalCost;
+      const tpl = getItemTemplate(entry.templateId);
+      send(conn.ws, { type: 'player:self', player: p });
+      send(conn.ws, { type: 'toast', tone: 'success', text: `Đã mua ${qty}x ${tpl?.name ?? 'vật phẩm'} (-${totalCost} Yên).` });
+      persistPlayerSnapshot(p);
+      break;
+    }
+
+    case 'secretshop:buy': {
+      const templateId = Number(msg.templateId);
+      const tpl = getItemTemplate(templateId);
+      if (!tpl || tpl.type === 19) return;
+      const isEquip = isEquippableItemType(tpl.type);
+      const rarity = isEquip ? Math.max(0, Math.min(6, Math.floor(Number(msg.rarity) || 0))) : 0;
+      const upgrade = isEquip ? Math.max(0, Math.min(16, Math.floor(Number(msg.upgrade) || 0))) : 0;
+      const qty = isEquip ? 1 : Math.max(1, Math.min(50, Math.floor(Number(msg.quantity) || 1)));
+      const ok = addItemToBag(p, tpl.id, qty, { rarity, upgrade });
+      if (!ok) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: 'Hành trang đã đầy (tối đa 42 ô)! Hãy bán bớt vật phẩm.' });
+        return;
+      }
+      const rMeta = getRarityMeta(rarity);
+      const suffix = isEquip
+        ? ` [${rMeta.label}]${upgrade > 0 ? ` +${upgrade}` : ''}`
+        : '';
+      send(conn.ws, { type: 'player:self', player: p });
+      send(conn.ws, {
+        type: 'toast',
+        tone: 'success',
+        text: `Shop ẩn: Đã nhận ${qty}x ${tpl.name}${suffix} (0 Yên).`,
+      });
+      persistPlayerSnapshot(p);
+      break;
+    }
+
+    case 'upgrade': {
+      if (!zone) return;
+      const equipUid = String(msg.equipUid || '');
+      const stoneUid = String(msg.stoneUid || '');
+      const useInsurance = Boolean(msg.useInsurance);
+
+      let item = p.bag.find((i) => i.uid === equipUid) ?? Object.values(p.equipment).find((i) => i?.uid === equipUid) ?? null;
+      if (!item) return;
+      const tpl = getItemTemplate(item.templateId);
+      if (!tpl || !isEquippableItemType(tpl.type)) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: 'Chỉ nâng cấp được trang bị!' });
+        return;
+      }
+      if (item.upgrade >= 16) {
+        send(conn.ws, { type: 'toast', tone: 'info', text: 'Trang bị đã đạt cấp tối đa (+16)!' });
+        return;
+      }
+      const stoneIdx = p.bag.findIndex((i) => i.uid === stoneUid);
+      if (stoneIdx === -1) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: 'Cần chọn Đá nâng cấp!' });
+        return;
+      }
+      const stone = p.bag[stoneIdx];
+      const stoneTpl = getItemTemplate(stone.templateId);
+      if (!stoneTpl || stoneTpl.type !== 26) return;
+
+      const stoneLevel = stone.templateId + 1;
+      const coinTable =
+        tpl.type === 1
+          ? gameData.upgrades.coinUpWeapon
+          : tpl.type === 0 || tpl.type === 2 || tpl.type === 4 || tpl.type === 6 || tpl.type === 8
+            ? gameData.upgrades.coinUpClothe
+            : gameData.upgrades.coinUpAdorn;
+      const baseCost = Math.min(80000, Math.max(200, Math.round((coinTable[item.upgrade] ?? 500) / 10)));
+      if (p.yen < baseCost) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: `Cần ${baseCost.toLocaleString('vi-VN')} Yên để đập đồ!` });
+        return;
+      }
+
+      // Check optional Bảo hiểm sơ cấp (templateId 242): valid for upgrading from +0..+7 (to +1..+8)
+      const canUseBasicInsurance = useInsurance && item.upgrade < 8;
+      const insIdx = canUseBasicInsurance ? p.bag.findIndex((i) => i.templateId === 242 && i.quantity > 0) : -1;
+      const protectedByInsurance = insIdx !== -1;
+
+      p.yen -= baseCost;
+      consumeOne(p, stoneIdx);
+      if (protectedByInsurance) {
+        const freshInsIdx = p.bag.findIndex((i) => i.templateId === 242 && i.quantity > 0);
+        if (freshInsIdx !== -1) consumeOne(p, freshInsIdx);
+      }
+
+      // Authentic risk-reward upgrade chance scaled by stone tier (supports full +1..+16 range)
+      const successRate = Math.min(95, Math.max(8, 86 - item.upgrade * 6 + stoneLevel * 6));
+      const roll = Math.random() * 100;
+      const success = roll <= successRate;
+
+      if (success) {
+        item.upgrade += 1;
+        recomputePlayerStats(p);
+        broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+        send(conn.ws, {
+          type: 'upgrade:result',
+          success: true,
+          message: `Nâng cấp thành công! ${tpl.name} lên +${item.upgrade} (Tỉ lệ ${successRate}%).`,
+          player: p,
+        });
+      } else if (protectedByInsurance) {
+        send(conn.ws, {
+          type: 'upgrade:result',
+          success: false,
+          message: `Thất bại nhưng Bảo hiểm sơ cấp đã giữ nguyên ${tpl.name} ở +${item.upgrade}!`,
+          player: p,
+        });
+      } else if (item.upgrade >= 4) {
+        item.upgrade -= 1;
+        recomputePlayerStats(p);
+        broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+        send(conn.ws, {
+          type: 'upgrade:result',
+          success: false,
+          message: `Nâng cấp thất bại! ${tpl.name} tụt xuống +${item.upgrade} (Tỉ lệ ${successRate}%).`,
+          player: p,
+        });
+      } else {
+        send(conn.ws, {
+          type: 'upgrade:result',
+          success: false,
+          message: `Nâng cấp thất bại! Trang bị giữ nguyên +${item.upgrade} (Tỉ lệ ${successRate}%).`,
+          player: p,
+        });
+      }
+      const activeQ = getActiveQuestDef(p.task.taskId);
+      if (activeQ.questType === 'upgrade') {
+        completeCurrentTask(conn, activeQ.rewardYen, activeQ.rewardExp);
+      }
+      persistPlayerSnapshot(p);
+      break;
+    }
+
+    case 'stat:add': {
+      const stat = String(msg.stat || '');
+      const amount = Math.max(1, Math.min(20, Math.floor(Number(msg.amount) || 1)));
+      if (p.potentialPoints < amount) return;
+      if (stat === 'str') p.str += amount;
+      else if (stat === 'dex') p.dex += amount;
+      else if (stat === 'vit') p.vit += amount;
+      else if (stat === 'int') p.int += amount;
+      else return;
+
+      p.potentialPoints -= amount;
+      recomputePlayerStats(p);
+      send(conn.ws, { type: 'player:self', player: p });
+      persistPlayerSnapshot(p);
+      break;
+    }
+
+    case 'skill:addPoint': {
+      const stid = Number(msg.skillTemplateId);
+      if (p.skillPoints <= 0) return;
+      const tpl = getSkillTemplate(stid);
+      if (!tpl) return;
+      if (tpl.classId !== p.classId && stid !== 0) return;
+
+      let sk = p.skills.find((s) => s.templateId === stid);
+      if (!sk) {
+        sk = { templateId: stid, point: 0 };
+        p.skills.push(sk);
+      }
+      if (sk.point >= Math.max(1, tpl.maxPoint)) return;
+      sk.point += 1;
+      p.skillPoints -= 1;
+
+      // Auto bind to first empty hotbar slot if active skill
+      if (tpl.type !== 0 && !p.hotbar.includes(stid)) {
+        const emptySlot = p.hotbar.findIndex((x) => x === null);
+        if (emptySlot !== -1) p.hotbar[emptySlot] = stid;
+      }
+
+      recomputePlayerStats(p);
+      send(conn.ws, { type: 'player:self', player: p });
+      send(conn.ws, { type: 'toast', tone: 'success', text: `Đã tăng ${tpl.name} lên cấp ${sk.point}!` });
+      persistPlayerSnapshot(p);
+      break;
+    }
+
+    case 'hotbar:set': {
+      const slot = Number(msg.slot);
+      const stid = msg.skillTemplateId === null ? null : Number(msg.skillTemplateId);
+      if (slot < 0 || slot > 4) return;
+      if (stid !== null && !p.skills.some((s) => s.templateId === stid && s.point > 0)) return;
+      p.hotbar[slot] = stid;
+      send(conn.ws, { type: 'player:self', player: p });
+      persistPlayerSnapshot(p);
+      break;
+    }
+
+    case 'class:enroll': {
+      if (!zone) return;
+      const classId = Number(msg.classId);
+      if (classId < 1 || classId > 6) return;
+      const cls = getClassTemplate(classId);
+      if (!cls) return;
+
+      const isSwitching = p.classId !== 0;
+      if (!isSwitching) {
+        if (p.level < 10) {
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'warn',
+            text: `Cần đạt cấp 10 mới có thể nhập học! (Hiện tại Lv.${p.level}) Hãy làm nhiệm vụ để lên cấp.`,
+          });
+          return;
+        }
+      } else {
+        if (p.classId === classId) {
+          send(conn.ws, { type: 'toast', tone: 'info', text: `Bạn đang thuộc ${cls.name}.` });
+          return;
+        }
+        const scrollIdx = p.bag.findIndex((i) => i.templateId === CLASS_SWITCH_SCROLL_ID && i.quantity > 0);
+        if (scrollIdx === -1) {
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'warn',
+            text: `Cần có Cuộn Chuyển Đổi Môn Phái (bán tại Kanata · ${CLASS_SWITCH_SCROLL_PRICE.toLocaleString('vi-VN')} Yên) để đổi hệ!`,
+          });
+          return;
+        }
+        // Consume 1 switch scroll
+        consumeOne(p, scrollIdx);
+        // Refund spent skill points from old class skills (never grant free duplicate points)
+        const spentOnOld = p.skills
+          .filter((s) => s.templateId !== 0)
+          .reduce((sum, s) => sum + Math.max(0, s.point), 0);
+        p.skillPoints += Math.max(0, spentOnOld - 1);
+        // Safely return old weapon to bag (or drop at feet if bag is full)
+        const oldWpn = p.equipment['1'];
+        if (oldWpn) {
+          p.equipment['1'] = null;
+          if (p.bag.length < 42) {
+            p.bag.push(oldWpn);
+          } else {
+            addDrop(zone, oldWpn.templateId, oldWpn.quantity, p.x, p.y, null, Date.now(), oldWpn.rarity ?? 0, {
+              upgrade: oldWpn.upgrade,
+              options: oldWpn.options,
+              sys: oldWpn.sys,
+              droppedByPlayer: true,
+            });
+          }
+        }
+      }
+
+      p.classId = classId;
+      // Grant starter weapon for the chosen Ninja school!
+      const wpnId = getClassStarterWeapon(classId);
+      const wpn = createItemInstance(wpnId, 1, 0, [{ id: 0, param: 60 }, { id: 10, param: 8 }], classId, true);
+      p.equipment['1'] = wpn;
+
+      // Unlock class skills exclusively for the chosen school
+      p.skills = [{ templateId: 0, point: 1 }];
+      const firstSkills = cls.skillTemplateIds.slice(0, 6);
+      firstSkills.forEach((stid, i) => {
+        p.skills.push({ templateId: stid, point: i === 0 ? 1 : 0 });
+      });
+      p.hotbar = [
+        firstSkills[0] ?? 0,
+        firstSkills[1] ?? null,
+        firstSkills[2] ?? null,
+        firstSkills[3] ?? null,
+        0,
+      ];
+      if (!isSwitching) {
+        p.skillPoints += 4;
+        p.potentialPoints += 10;
+      }
+
+      recomputePlayerStats(p);
+      p.hp = p.maxHp;
+      p.mp = p.maxMp;
+      broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+      send(conn.ws, { type: 'player:self', player: p });
+      send(conn.ws, {
+        type: 'toast',
+        tone: 'success',
+        text: isSwitching
+          ? `Đã chuyển đổi sang ${cls.name}! Điểm kỹ năng đã được hoàn lại và vũ khí mới đã trang bị.`
+          : `Nhập học thành công! Bạn đã trở thành ${cls.name} và nhận vũ khí môn phái.`,
+      });
+      emitFx(zone, { kind: 'levelup', x: p.x, y: p.y - 40, text: cls.name });
+      persistPlayerSnapshot(p);
+      checkAutoQuestCompletion(conn);
+      break;
+    }
+
+    case 'npc:interact': {
+      const npcId = Number(msg.npcId);
+      const tpl = getNpcTemplate(npcId);
+      if (!tpl) return;
+      send(conn.ws, { type: 'npc:dialog', dialog: buildNpcDialog(npcId, p) });
+      break;
+    }
+
+    case 'npc:action': {
+      if (!zone) return;
+      const action = String(msg.action || '');
+      if (action === 'heal') {
+        p.hp = p.maxHp;
+        p.mp = p.maxMp;
+        emitFx(zone, { kind: 'heal', x: p.x, y: p.y - 36, text: 'Hồi phục đầy!' });
+        send(conn.ws, { type: 'player:self', player: p });
+      } else if (action === 'save') {
+        p.savedMapId = p.mapId;
+        send(conn.ws, { type: 'toast', tone: 'success', text: `Đã lưu tọa độ hồi sinh tại ${zone.map.name}.` });
+        send(conn.ws, { type: 'player:self', player: p });
+        persistPlayerSnapshot(p);
+      } else if (action === 'leaderboard') {
+        void getTopPlayers(Array.from(allClients.values()).map((c) => c.player)).then((entries) => {
+          send(conn.ws, {
+            type: 'leaderboard',
+            entries,
+          });
+        });
+      } else if (action === 'quest_complete') {
+        const q = getActiveQuestDef(p.task.taskId);
+        if (q.questType === 'talk_npc' && q.targetNpcId !== undefined) {
+          const npcHere = zone.map.npcs.some(
+            (n) => n.id === q.targetNpcId || (q.targetNpcId === 7 && n.id === 8),
+          );
+          if (!npcHere) {
+            send(conn.ws, { type: 'toast', tone: 'warn', text: `Hãy tới ${q.locationHint} để gặp NPC nhiệm vụ!` });
+            return;
+          }
+          grantNpcQuestAssist(conn, zone, q);
+          completeCurrentTask(conn, q.rewardYen, q.rewardExp);
+        }
+      }
+      break;
+    }
+
+    case 'chat': {
+      if (!zone) return;
+      const now = Date.now();
+      if (now - conn.lastChatAt < 400) return;
+      conn.lastChatAt = now;
+      const text = String(msg.text || '').trim().slice(0, 140);
+      if (!text) return;
+      if (text.toLowerCase() === 'shopan') return;
+      const channel = msg.channel === 'world' ? 'world' : 'map';
+      const chatMsg: ChatMessage = {
+        id: `c_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        channel,
+        senderId: p.id,
+        senderName: p.name,
+        text,
+        timestamp: now,
+      };
+      if (channel === 'world') {
+        broadcastWorld({ type: 'chat', msg: chatMsg });
+      } else {
+        broadcastZone(zone, { type: 'chat', msg: chatMsg });
+      }
+      break;
+    }
+
+    case 'respawn': {
+      if (p.hp > 0) return;
+      p.hp = p.maxHp;
+      p.mp = p.maxMp;
+      joinZone(conn, p.savedMapId || 22, p.zoneId);
+      send(conn.ws, { type: 'toast', tone: 'info', text: 'Bạn đã hồi sinh tại làng.' });
+      break;
+    }
+
+    case 'leaderboard:get': {
+      void getTopPlayers(Array.from(allClients.values()).map((c) => c.player)).then((entries) => {
+        send(conn.ws, {
+          type: 'leaderboard',
+          entries,
+        });
+      });
+      break;
+    }
+  }
+}
+
+function consumeOne(p: PrivatePlayerData, bagIndex: number): void {
+  const inst = p.bag[bagIndex];
+  if (!inst) return;
+  inst.quantity -= 1;
+  if (inst.quantity <= 0) {
+    p.bag.splice(bagIndex, 1);
+  }
+}
+
+function useConsumableItem(
+  conn: ClientConn,
+  zone: ZoneState,
+  bagIndex: number,
+  tpl: { id: number; type: number; name: string; level: number; iconId: number },
+): void {
+  const p = conn.player;
+  const now = Date.now();
+  const spec = CONSUMABLE_SPECS[tpl.id];
+
+  if (tpl.type === 16) {
+    // Instant full heal in 1 crisp burst (no timer badge clutter)
+    const hpGain = spec?.instantHp ?? Math.max(150, tpl.level * 36 + 150);
+    p.hp = Math.min(p.maxHp, p.hp + hpGain);
+    consumeOne(p, bagIndex);
+    emitFx(zone, { kind: 'heal', x: p.x, y: p.y - 34, text: `+${hpGain} HP` });
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+  } else if (tpl.type === 17) {
+    const mpGain = spec?.instantMp ?? Math.max(150, tpl.level * 28 + 120);
+    p.mp = Math.min(p.maxMp, p.mp + mpGain);
+    consumeOne(p, bagIndex);
+    emitFx(zone, { kind: 'heal', x: p.x, y: p.y - 34, text: `+${mpGain} MP` });
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+  } else if (tpl.type === 18) {
+    const hpPerTick = spec?.hpPerTick ?? Math.max(10, Math.round(tpl.level * 1.2 + 5));
+    const mpPerTick = spec?.mpPerTick ?? hpPerTick;
+    const durationMs = spec?.durationMs ?? 30 * MINUTE;
+    p.hp = Math.min(p.maxHp, p.hp + (spec?.instantHp ?? hpPerTick));
+    p.mp = Math.min(p.maxMp, p.mp + (spec?.instantMp ?? mpPerTick));
+    upsertActiveEffect(p, {
+      id: 'food_buff',
+      kind: 'food',
+      name: tpl.name,
+      iconId: tpl.iconId,
+      templateId: tpl.id,
+      hpPerTick,
+      mpPerTick,
+      startedAt: now,
+      expiresAt: now + durationMs,
+      durationMs,
+    });
+    consumeOne(p, bagIndex);
+    emitFx(zone, { kind: 'heal', x: p.x, y: p.y - 34, text: `${tpl.name} (${formatDurationVi(durationMs)})` });
+    send(conn.ws, {
+      type: 'toast',
+      tone: 'success',
+      text: `Đã dùng ${tpl.name}: hồi ${hpPerTick} HP & ${mpPerTick} MP mỗi 0.5 giây trong ${formatDurationVi(durationMs)}.`,
+    });
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+  }
+  const activeQ = getActiveQuestDef(p.task.taskId);
+  if (activeQ.questType === 'use_consumable') {
+    completeCurrentTask(conn, activeQ.rewardYen, activeQ.rewardExp);
+  }
+}
+
+function useSpecialItem(
+  conn: ClientConn,
+  zone: ZoneState,
+  bagIndex: number,
+  tpl: { id: number; type: number; name: string; level: number; iconId: number },
+): void {
+  const p = conn.player;
+  if (tpl.id === 28) {
+    // Nhân sâm ngàn năm: +10% EXP của level hiện tại
+    const bonusExp = Math.max(50, Math.round(p.expToNext * 0.1));
+    consumeOne(p, bagIndex);
+    emitFx(zone, { kind: 'exp', x: p.x, y: p.y - 44, text: `+${bonusExp.toLocaleString('vi-VN')} EXP` });
+    send(conn.ws, { type: 'toast', tone: 'success', text: `Dùng ${tpl.name}: +10% EXP (+${bonusExp.toLocaleString('vi-VN')}).` });
+    gainExp(conn, zone, bonusExp);
+    return;
+  }
+  if (tpl.id === 252) {
+    p.skillPoints += 1;
+    consumeOne(p, bagIndex);
+    send(conn.ws, { type: 'toast', tone: 'success', text: `Học ${tpl.name}: +1 điểm kỹ năng!` });
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+    return;
+  }
+  if (tpl.id === 253) {
+    p.potentialPoints += 10;
+    consumeOne(p, bagIndex);
+    send(conn.ws, { type: 'toast', tone: 'success', text: `Học ${tpl.name}: +10 điểm tiềm năng!` });
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+    return;
+  }
+  if (tpl.id === 240) {
+    const refunded = Math.max(0, (p.str - 10) + (p.dex - 10) + (p.vit - 10) + (p.int - 10));
+    p.str = 10; p.dex = 10; p.vit = 10; p.int = 10;
+    p.potentialPoints += refunded;
+    consumeOne(p, bagIndex);
+    recomputePlayerStats(p);
+    send(conn.ws, { type: 'toast', tone: 'success', text: `Đã tẩy tiềm năng! Hoàn lại ${refunded} điểm.` });
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+    return;
+  }
+  if (tpl.id === 241) {
+    let refunded = 0;
+    for (const sk of p.skills) {
+      if (sk.templateId === 0) {
+        if (sk.point > 1) { refunded += sk.point - 1; sk.point = 1; }
+      } else {
+        refunded += sk.point;
+        sk.point = 0;
+      }
+    }
+    p.skillPoints += refunded;
+    consumeOne(p, bagIndex);
+    recomputePlayerStats(p);
+    send(conn.ws, { type: 'toast', tone: 'success', text: `Đã tẩy kỹ năng! Hoàn lại ${refunded} điểm.` });
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+    return;
+  }
+  if (tpl.id === 34 || tpl.id === 36) {
+    if (tpl.id === 34) consumeOne(p, bagIndex);
+    joinZone(conn, p.savedMapId || 22, p.zoneId);
+    send(conn.ws, { type: 'toast', tone: 'info', text: `Đã dùng ${tpl.name} quay về điểm lưu!` });
+    return;
+  }
+  if (tpl.id === 247) {
+    // Thỏi bạc: đổi lấy 50.000 Yên + 200 Xu
+    p.yen += 50000;
+    p.xu += 200;
+    consumeOne(p, bagIndex);
+    emitFx(zone, { kind: 'yen', x: p.x, y: p.y - 38, text: '+50.000 Yên' });
+    send(conn.ws, { type: 'toast', tone: 'success', text: `Mở ${tpl.name}: nhận +50.000 Yên & +200 Xu!` });
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+    return;
+  }
+  if (tpl.id === 248) {
+    // Nấm linh chi: x2 EXP đánh quái trong 5 giờ (cộng dồn khi dùng tiếp)
+    const now = Date.now();
+    const FIVE_HOURS = 5 * 60 * 60 * 1000;
+    const prev = getActiveEffects(p).find((e) => e.id === 'exp_x2' && e.expiresAt > now);
+    const baseExpire = prev ? prev.expiresAt : now;
+    const expiresAt = baseExpire + FIVE_HOURS;
+    const durationMs = expiresAt - now;
+    upsertActiveEffect(p, {
+      id: 'exp_x2',
+      kind: 'exp_buff',
+      name: `${tpl.name} (x2 EXP)`,
+      iconId: tpl.iconId,
+      templateId: tpl.id,
+      hpPerTick: 0,
+      mpPerTick: 0,
+      expMult: 2,
+      startedAt: now,
+      expiresAt,
+      durationMs,
+    });
+    consumeOne(p, bagIndex);
+    emitFx(zone, { kind: 'exp', x: p.x, y: p.y - 44, text: 'x2 EXP (5h)' });
+    send(conn.ws, { type: 'toast', tone: 'success', text: `Đã dùng ${tpl.name}: x2 EXP đánh quái (còn ${formatDurationVi(durationMs)})!` });
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+    return;
+  }
+  if (tpl.id === 38) {
+    // Phúc nang nhẫn giả: phần thưởng bất ngờ
+    consumeOne(p, bagIndex);
+    const roll = Math.random();
+    let msgText = '';
+    if (roll < 0.35) {
+      const yenGain = 15000 + Math.floor(Math.random() * 25000);
+      p.yen += yenGain;
+      msgText = `+${yenGain.toLocaleString('vi-VN')} Yên`;
+      emitFx(zone, { kind: 'yen', x: p.x, y: p.y - 38, text: msgText });
+    } else if (roll < 0.65) {
+      const stoneId = 4 + Math.floor(Math.random() * 4); // Đá cấp 5..8
+      const st = getItemTemplate(stoneId);
+      addItemToBag(p, stoneId, 1);
+      msgText = `1x ${st?.name ?? 'Đá nâng cấp'}`;
+    } else if (roll < 0.85) {
+      addItemToBag(p, 28, 1); // Nhân sâm ngàn năm
+      msgText = '1x Nhân sâm ngàn năm';
+    } else {
+      addItemToBag(p, 248, 1); // Nấm linh chi
+      msgText = '1x Nấm linh chi (x2 EXP)';
+    }
+    send(conn.ws, { type: 'toast', tone: 'success', text: `Mở ${tpl.name}: nhận ${msgText}!` });
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+    return;
+  }
+  if (tpl.id === CLASS_SWITCH_SCROLL_ID) {
+    send(conn.ws, {
+      type: 'toast',
+      tone: 'info',
+      text: 'Hãy mang Cuộn Chuyển Đổi đến gặp Cô Toyotomi, Thầy Ookamesama hoặc Thầy Kazeto để đổi hệ môn phái.',
+    });
+    return;
+  }
+  send(conn.ws, { type: 'toast', tone: 'info', text: `${tpl.name} hiện chưa hỗ trợ kích hoạt.` });
+}
+
+function handleAttack(conn: ClientConn, zone: ZoneState, skillTemplateId: number, targetMobId: string | null): void {
+  const p = conn.player;
+  const now = Date.now();
+
+  // Require an equipped weapon in slot 1 to attack or use skills
+  const eqWpn = p.equipment['1'];
+  if (!eqWpn) {
+    send(conn.ws, {
+      type: 'toast',
+      tone: 'warn',
+      text: 'Bạn chưa trang bị vũ khí! Hãy mở Hành trang để mang vũ khí vào.',
+    });
+    return;
+  }
+  const reqClass = getWeaponRequiredClass(eqWpn.templateId);
+  if (reqClass > 0 && p.classId !== reqClass) {
+    const reqName = getClassTemplate(reqClass)?.name ?? 'môn phái khác';
+    send(conn.ws, {
+      type: 'toast',
+      tone: 'warn',
+      text: `Vũ khí đang cầm chỉ dành cho ${reqName}! Hãy đổi vũ khí đúng hệ để tấn công.`,
+    });
+    return;
+  }
+
+  // Enforce skill belongs to character's chosen class (0 = basic attack allowed for all)
+  const myCls = getClassTemplate(p.classId);
+  if (
+    skillTemplateId !== 0 &&
+    myCls &&
+    !myCls.skillTemplateIds.includes(skillTemplateId)
+  ) {
+    skillTemplateId = 0;
+  }
+
+  let skillTpl = getSkillTemplate(skillTemplateId);
+  let skillState = p.skills.find((s) => s.templateId === skillTemplateId && s.point > 0);
+  if (!skillTpl || !skillState) {
+    skillTpl = getSkillTemplate(0);
+    skillState = { templateId: 0, point: 1 };
+    skillTemplateId = 0;
+  }
+
+  const levelData = skillTpl?.levels[Math.max(0, Math.min((skillState.point || 1) - 1, (skillTpl?.levels.length || 1) - 1))];
+  const cdMs = Math.max(320, levelData?.coolDown ?? 450);
+  const lastCd = conn.cooldowns.get(skillTemplateId) ?? 0;
+  if (now < lastCd) return;
+
+  const manaCost = skillTemplateId === 0 ? 0 : Math.max(4, levelData?.manaUse ?? 10);
+  if (p.mp < manaCost) {
+    send(conn.ws, { type: 'toast', tone: 'warn', text: 'Không đủ MP!' });
+    return;
+  }
+
+  const wasInAir = p.state === 'jump' || p.state === 'fall';
+  p.mp -= manaCost;
+  conn.cooldowns.set(skillTemplateId, now + cdMs);
+  p.lastSkillId = skillTemplateId;
+  p.lastAttackAt = now;
+  p.state = 'attack';
+
+  // Buff skill
+  if (skillTpl && skillTpl.type === 2) {
+    const buffDuration = 20000;
+    p.buffActiveUntil = now + buffDuration;
+    upsertActiveEffect(p, {
+      id: 'class_buff',
+      kind: 'buff',
+      name: skillTpl.name || 'Tăng lực',
+      iconId: skillTpl.iconId || 0,
+      hpPerTick: 0,
+      mpPerTick: 0,
+      atkMult: 1.2,
+      startedAt: now,
+      expiresAt: now + buffDuration,
+      durationMs: buffDuration,
+    });
+    recomputePlayerStats(p);
+    p.hp = Math.min(p.maxHp, p.hp + Math.round(p.maxHp * 0.15));
+    emitFx(zone, {
+      kind: 'skill',
+      x: p.x,
+      y: p.y,
+      skillId: skillTemplateId,
+      classId: p.classId,
+      dir: p.dir,
+      playerId: p.id,
+      inAir: wasInAir,
+      text: getClassPrimaryColor(p.classId),
+    });
+    emitFx(zone, { kind: 'heal', x: p.x, y: p.y - 44, text: 'Tăng lực +20% (20s)!' });
+    broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+    send(conn.ws, { type: 'player:self', player: p });
+    return;
+  }
+
+  // Range from skill template (distinct melee vs ranged feel per Ninja school)
+  const isRanged = p.classId === 2 || p.classId === 4 || p.classId === 6;
+  const baseRangeX =
+    p.classId === 4 ? 260 : // Cung: longest reach
+    p.classId === 2 ? 235 : // Phi Tiêu: crisp ranged throw
+    p.classId === 6 ? 210 : // Quạt: mid-long wind wave
+    p.classId === 5 ? 148 : // Đao: wide heavy cleave
+    p.classId === 1 ? 132 : // Kiếm: balanced slash
+    120; // Kunai / basic: quick close strike
+  const rangeX = Math.max(baseRangeX, Math.min(360, (levelData?.dx ?? 100) * 1.45));
+  const rangeY = Math.max(96, Math.min(190, (levelData?.dy ?? 80) * 1.45));
+  const maxTargets = Math.max(1, Math.min(6, levelData?.maxFight ?? (skillTpl?.type === 3 ? 4 : 1)));
+
+  // Find candidate alive mobs inside range (prioritize targeted mob)
+  const candidates = Array.from(zone.mobs.values())
+    .filter((m) => m.alive)
+    .filter((m) => Math.abs(m.x - p.x) <= rangeX && Math.abs(m.y - p.y) <= rangeY)
+    .sort((a, b) => {
+      if (targetMobId) {
+        if (a.id === targetMobId) return -1;
+        if (b.id === targetMobId) return 1;
+      }
+      return Math.hypot(a.x - p.x, a.y - p.y) - Math.hypot(b.x - p.x, b.y - p.y);
+    })
+    .slice(0, maxTargets);
+
+  // Face target if one was hit
+  if (candidates.length > 0) {
+    p.dir = candidates[0].x >= p.x ? 1 : -1;
+  }
+
+  broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+  emitFx(zone, {
+    kind: 'skill',
+    x: p.x,
+    y: p.y,
+    skillId: skillTemplateId,
+    classId: p.classId,
+    dir: p.dir,
+    playerId: p.id,
+    inAir: wasInAir,
+    targetX: candidates[0]?.x ?? p.x + p.dir * (isRanged ? 180 : 76),
+    targetY: candidates[0] ? candidates[0].y - 16 : p.y - 18,
+    hitTargets: candidates.map((m) => ({ x: m.x, y: m.y })),
+    text: getClassPrimaryColor(p.classId),
+  });
+
+  const skillMult = skillTemplateId === 0 ? 1 : 1.35 + (skillState.point - 1) * 0.18;
+
+  for (const mob of candidates) {
+    // Accuracy (Chính xác) reduces the small base miss chance on higher-level mobs
+    const missChance = Math.max(0, Math.min(18, (mob.level - p.level) * 0.6 - (p.accuracy ?? 0) * 0.08));
+    if (missChance > 0 && Math.random() * 100 < missChance) {
+      emitFx(zone, { kind: 'miss', x: mob.x, y: mob.y - 34, text: 'Né!' });
+      continue;
+    }
+    const isCrit = Math.random() * 100 < p.crit;
+    const variance = 0.88 + Math.random() * 0.24;
+    const mobDef = mob.level * 1.4;
+    const critMult = isCrit ? 1.85 + (p.critDmgBonus ?? 0) / 100 : 1;
+    const rawDmg = Math.max(8, (p.atk * skillMult - mobDef) * variance * critMult);
+    const dmg = Math.round(rawDmg);
+
+    mob.hp = Math.max(0, mob.hp - dmg);
+    mob.hurtAt = now;
+    mob.targetPlayerId = mob.templateId === 0 ? null : p.id;
+
+    emitFx(zone, {
+      kind: isCrit ? 'crit' : 'damage',
+      x: mob.x + (Math.random() - 0.5) * 16,
+      y: mob.y - 34,
+      text: isCrit ? `${dmg}!` : `-${dmg}`,
+    });
+
+    if (mob.hp <= 0) {
+      mob.alive = false;
+      mob.targetPlayerId = null;
+      const spawn = zone.map.mobs.find((s) => s.spawnId === mob.spawnId);
+      const respawnMs = mob.levelBoss > 0
+        ? Math.max(15000, spawn?.refreshTime ?? 30000)
+        : spawn ? Math.max(4000, Math.min(18000, spawn.refreshTime)) : 6000;
+      zone.mobRespawnAt.set(mob.id, now + respawnMs);
+
+      p.mobsKilled += 1;
+      const bossMult = mob.levelBoss > 0 ? (mob.levelBoss === 2 ? 6 : 3.5) : 1;
+      const expGain = Math.round((45 + mob.level * 28 + Math.pow(mob.level, 1.25) * 6) * bossMult);
+      emitFx(zone, { kind: 'exp', x: mob.x, y: mob.y - 48, text: `+${expGain.toLocaleString('vi-VN')} EXP` });
+      gainExp(conn, zone, expGain);
+      advanceTaskOnMobKill(conn, mob.templateId, mob.level);
+
+      // Broadcast world announcement & cinematic boss defeat burst when a legendary raid boss falls
+      if (mob.levelBoss > 0 && (zone.map.isBossArena || mob.levelBoss >= 2 || mob.level >= 50)) {
+        const mobTpl = getMobTemplate(mob.templateId);
+        const isLv99 = mob.level >= 99 || mob.templateId === 218;
+        emitFx(zone, {
+          kind: 'boss_defeat',
+          x: mob.x,
+          y: mob.y,
+          classId: mob.levelBoss,
+          text: isLv99 ? 'red' : 'gold',
+        });
+        broadcastWorld({
+          type: 'chat',
+          msg: {
+            id: `boss_${now}_${Math.random().toString(36).slice(2, 6)}`,
+            channel: 'system',
+            senderId: 'system',
+            senderName: 'Thế giới',
+            text: `⚔️ ${p.name} đã hạ gục ${mob.levelBoss >= 2 ? 'Đại Boss' : 'Boss'} ${mobTpl?.name ?? 'Huyền thoại'} (Lv.${mob.level}) tại ${zone.map.name}!`,
+            timestamp: now,
+          },
+        });
+
+        // Grant boss-slayer aura & hair transformation:
+        // Lv.50..92 boss -> 'gold' (golden aura + golden hair)
+        // Lv.100 boss (templateId 218) -> 'red' (intense crimson aura + red hair, never downgraded)
+        const earnedAura: 'gold' | 'red' | null =
+          mob.level >= 99 || mob.templateId === 218
+            ? 'red'
+            : mob.level >= 50
+              ? 'gold'
+              : null;
+        if (earnedAura) {
+          const ONE_YEAR_MS = 365 * 24 * 3600 * 1000;
+          const recipients = zone.map.isBossArena
+            ? [...zone.players.values()].filter((c) => c.player.hp > 0)
+            : [conn];
+          for (const rc of recipients) {
+            const tp = rc.player;
+            if (tp.bossAura === 'red' && earnedAura === 'gold') continue;
+            // Replace previous boss_aura effect cleanly
+            tp.activeEffects = getActiveEffects(tp).filter((e) => e.kind !== 'boss_aura');
+            tp.bossAura = earnedAura;
+            upsertActiveEffect(tp, {
+              id: earnedAura === 'red' ? 'boss_aura_red' : 'boss_aura_gold',
+              kind: 'boss_aura',
+              name: earnedAura === 'red' ? 'Huyết Quang Boss 100' : 'Hoàng Kim Boss 50+',
+              iconId: 0,
+              hpPerTick: 0,
+              mpPerTick: 0,
+              startedAt: now,
+              expiresAt: now + ONE_YEAR_MS,
+              durationMs: ONE_YEAR_MS,
+            });
+            emitFx(zone, {
+              kind: 'levelup',
+              x: tp.x,
+              y: tp.y - 38,
+              text: earnedAura === 'red' ? 'Tóc Đỏ · Huyết Quang!' : 'Tóc Vàng · Kim Quang!',
+            });
+            send(rc.ws, {
+              type: 'toast',
+              tone: 'success',
+              text:
+                earnedAura === 'red'
+                  ? `Hạ gục Boss Lv.${mob.level}! Hào quang đỏ rực rỡ tỏa ra và tóc bạn đã hóa Đỏ!`
+                  : `Hạ gục Boss Lv.${mob.level}! Hào quang vàng tỏa ra và tóc bạn đã hóa Vàng!`,
+            });
+            send(rc.ws, { type: 'player:self', player: tp });
+            broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(tp) });
+          }
+        }
+      }
+
+      // Server-authoritative item drops!
+      spawnDropsForMob(zone, mob, p.id);
+    }
+
+    broadcastZone(zone, { type: 'mob:update', mob });
+  }
+
+  send(conn.ws, { type: 'player:self', player: p });
+}
+
+function spawnDropsForMob(zone: ZoneState, mob: MobRuntimeState, ownerId: string): void {
+  const now = Date.now();
+  // Always drop Yên
+  const yenAmount = Math.round((35 + mob.level * 24 + Math.random() * 25) * (mob.levelBoss > 0 ? (mob.levelBoss >= 2 ? 18 : 10) : 1));
+  addDrop(zone, 12, yenAmount, mob.x - 12, mob.y, ownerId, now);
+
+  // Dedicated rich loot shower for legendary raid bosses
+  if (mob.levelBoss > 0 && (zone.map.isBossArena || mob.levelBoss >= 2 || mob.level >= 50)) {
+    // High-tier upgrade stone (guaranteed, scaled across Lv.45..100)
+    const minStone =
+      mob.level >= 90 ? 8 : mob.level >= 75 ? 7 : mob.level >= 65 ? 6 : 4; // Đá cấp 5..12
+    const maxStone =
+      mob.level >= 90 ? 11 : mob.level >= 75 ? 9 : mob.level >= 65 ? 8 : 7;
+    const stoneId = minStone + Math.floor(Math.random() * (maxStone - minStone + 1));
+    addDrop(zone, stoneId, 1, mob.x + 14, mob.y, ownerId, now);
+
+    // High-tier instant HP & MP potions (guaranteed)
+    addDrop(zone, 565, 2, mob.x - 32, mob.y, ownerId, now);
+    addDrop(zone, 566, 2, mob.x + 34, mob.y, ownerId, now);
+
+    // Event / Special item drop (guaranteed 1-2 items)
+    const eventPool: Record<number, number[]> = {
+      7: [242, 28, 38, 247, 248],          // Quỷ Nhãn Vương (Lv.45)
+      166: [242, 260, 28, 38, 247, 248],   // Sơn Tinh (Lv.50)
+      167: [242, 260, 28, 38, 247, 248],   // Thủy Tinh (Lv.55)
+      17: [248, 242, 28, 38, 247, 260],    // Kiếm Quỷ Băng Giá (Lv.65)
+      140: [248, 28, 38, 247, 258, 252, 253], // Tử Lôi Diệu Thiên Long (Lv.75)
+      141: [248, 28, 38, 247, 259, 252, 253], // Hỏa Kỳ Lân (Lv.85)
+      219: [248, 252, 253, 247, 242, 260], // Băng Ma Quỷ Vương (Lv.92)
+      218: [248, 252, 253, 258, 259, 247, 242, 260], // Tướng giặc (Lv.100)
+    };
+    const evList = eventPool[mob.templateId] ?? [28, 38, 247, 248];
+    const pickedEvent = evList[Math.floor(Math.random() * evList.length)];
+    addDrop(zone, pickedEvent, 1, mob.x - 50, mob.y, ownerId, now);
+
+    if (mob.levelBoss >= 2 || Math.random() < 0.55) {
+      const bonusEvent = evList[Math.floor(Math.random() * evList.length)];
+      addDrop(zone, bonusEvent, 1, mob.x + 52, mob.y, ownerId, now);
+    }
+
+    // Thematic equipment drop
+    const gearPoolByBoss: Record<number, number[]> = {
+      7: [97, 102, 107, 112, 117, 122, 132, 142], // Quỷ Nhãn Vương (Lv.40-45 gear)
+      166: [132, 142, 152, 162, 130, 140], // Sơn Tinh armor
+      167: [118, 133, 143, 153, 163, 117], // Thủy Tinh armor/tiêu
+      17: [98, 103, 108, 113, 118, 123, 152, 162], // Kiếm Quỷ Băng Giá (Lv.50 gear)
+      140: [123, 103, 113, 102, 112, 122], // Lôi/Phong gear
+      141: [98, 108, 97, 107, 162, 163],   // Hỏa gear
+      219: [98, 103, 108, 113, 118, 123, 153, 163], // Băng Ma Quỷ Vương gear
+      218: [98, 103, 108, 113, 118, 123, 162, 163], // Supreme Lv.100 boss set
+    };
+    const gearPool = gearPoolByBoss[mob.templateId] ?? [98, 103, 108, 113, 118, 123];
+    const pickedGear = gearPool[Math.floor(Math.random() * gearPool.length)];
+    const gearRarity = rollEquipmentRarity(mob.levelBoss);
+    addDrop(zone, pickedGear, 1, mob.x, mob.y, ownerId, now, gearRarity);
+    if (gearRarity >= 5) {
+      const gearTpl = getItemTemplate(pickedGear);
+      const rMeta = getRarityMeta(gearRarity);
+      const killer = zone.players.get(ownerId)?.player.name ?? 'Ninja';
+      broadcastWorld({
+        type: 'chat',
+        msg: {
+          id: `rare_${now}_${Math.random().toString(36).slice(2, 6)}`,
+          channel: 'system',
+          senderId: 'system',
+          senderName: 'Hiếm',
+          text: `✨ ${killer} vừa đánh rơi trang bị [${rMeta.label}] ${gearTpl?.name ?? 'Cực phẩm'} tại ${zone.map.name}!`,
+          timestamp: now,
+        },
+      });
+    }
+    return;
+  }
+
+  // Fallback elite drop (if any)
+  if (mob.levelBoss === 1) {
+    const eliteStone = mob.level >= 45 ? 4 : 3;
+    addDrop(zone, eliteStone, 1, mob.x + 14, mob.y, ownerId, now);
+    const eliteGear = [97, 102, 107, 112, 117, 122, 132, 142, 152, 162];
+    const picked = eliteGear[Math.floor(Math.random() * eliteGear.length)];
+    const gearRarity = rollEquipmentRarity(1);
+    addDrop(zone, picked, 1, mob.x + 28, mob.y, ownerId, now, gearRarity);
+    return;
+  }
+
+  const roll = Math.random();
+  if (roll < 0.42) {
+    // Upgrade stone (Đá cấp 1..6 based on mob level)
+    const stoneId =
+      mob.level >= 65 ? 5
+        : mob.level >= 45 ? 4
+          : mob.level >= 25 ? 3
+            : mob.level >= 15 ? 2
+              : mob.level >= 7 ? 1 : 0;
+    addDrop(zone, stoneId, 1, mob.x + 12, mob.y, ownerId, now);
+  } else if (roll < 0.68) {
+    // HP / MP potion scaled by region level
+    const potId =
+      Math.random() > 0.45
+        ? mob.level >= 60 ? 17 : mob.level >= 35 ? 16 : mob.level >= 20 ? 15 : mob.level >= 10 ? 14 : 13
+        : mob.level >= 60 ? 22 : mob.level >= 35 ? 21 : mob.level >= 20 ? 20 : mob.level >= 10 ? 19 : 18;
+    addDrop(zone, potId, 1, mob.x + 12, mob.y, ownerId, now);
+  } else if (roll < 0.78 && mob.level >= 5) {
+    // Bonus gear drop scaled to hunting zone level with 7-tier rarity roll!
+    const gearPool =
+      mob.level >= 55
+        ? [98, 103, 108, 113, 118, 123, 133, 143, 153, 163]
+        : mob.level >= 40
+          ? [97, 102, 107, 112, 117, 122, 132, 142, 152, 162]
+          : mob.level >= 28
+            ? [96, 101, 106, 111, 116, 121, 131, 141, 151]
+            : [94, 99, 104, 109, 114, 119, 124, 134, 144];
+    const picked = gearPool[Math.floor(Math.random() * gearPool.length)];
+    const gearRarity = rollEquipmentRarity(0);
+    addDrop(zone, picked, 1, mob.x + 8, mob.y, ownerId, now, gearRarity);
+    if (gearRarity >= 5) {
+      const gearTpl = getItemTemplate(picked);
+      const rMeta = getRarityMeta(gearRarity);
+      const killer = zone.players.get(ownerId)?.player.name ?? 'Ninja';
+      broadcastWorld({
+        type: 'chat',
+        msg: {
+          id: `rare_${now}_${Math.random().toString(36).slice(2, 6)}`,
+          channel: 'system',
+          senderId: 'system',
+          senderName: 'Hiếm',
+          text: `✨ ${killer} vừa đánh rơi trang bị [${rMeta.label}] ${gearTpl?.name ?? 'Cực phẩm'} tại ${zone.map.name}!`,
+          timestamp: now,
+        },
+      });
+    }
+  }
+}
+
+function addDrop(
+  zone: ZoneState,
+  templateId: number,
+  quantity: number,
+  x: number,
+  y: number,
+  ownerId: string | null,
+  createdAt: number,
+  rarity = 0,
+  extra?: { upgrade?: number; options?: Array<{ id: number; param: number }>; sys?: number; droppedByPlayer?: boolean },
+): void {
+  const safeX = Math.max(24, Math.min(zone.map.tmw * zone.map.tileSize - 24, x));
+  const groundY = findGroundY(zone.map, safeX, Math.max(0, y - 16));
+  const drop: ItemDropState = {
+    id: `dr_${crypto.randomBytes(5).toString('hex')}`,
+    templateId,
+    quantity,
+    rarity,
+    upgrade: extra?.upgrade,
+    options: extra?.options,
+    sys: extra?.sys,
+    droppedByPlayer: extra?.droppedByPlayer,
+    x: safeX,
+    y: groundY,
+    ownerId,
+    createdAt,
+  };
+  zone.drops.set(drop.id, drop);
+  broadcastZone(zone, { type: 'drop:add', drop });
+}
+
+function collectDrop(conn: ClientConn, zone: ZoneState, dropId: string, isAutoWalkOver: boolean): void {
+  const p = conn.player;
+  const drop = zone.drops.get(dropId);
+  if (!drop) {
+    if (!isAutoWalkOver) {
+      send(conn.ws, { type: 'drop:remove', dropId });
+    }
+    return;
+  }
+  if (Math.hypot(drop.x - p.x, drop.y - p.y) > 165) {
+    if (!isAutoWalkOver) {
+      send(conn.ws, { type: 'toast', tone: 'warn', text: 'Hãy lại gần vật phẩm hơn để nhặt!' });
+    }
+    return;
+  }
+
+  if (drop.templateId === 12) {
+    p.yen += drop.quantity;
+    emitFx(zone, { kind: 'yen', x: drop.x, y: drop.y - 16, text: `+${drop.quantity} Yên` });
+  } else {
+    const added = addItemToBag(p, drop.templateId, drop.quantity, {
+      rarity: drop.rarity ?? 0,
+      upgrade: drop.upgrade ?? 0,
+      options: drop.options,
+      sys: drop.sys,
+    });
+    if (!added) {
+      if (!isAutoWalkOver) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: 'Hành trang đã đầy!' });
+      }
+      return;
+    }
+    const tpl = getItemTemplate(drop.templateId);
+    const rTag = tpl && isEquippableItemType(tpl.type) && (drop.rarity ?? 0) > 0 ? `[${getRarityMeta(drop.rarity).label}] ` : '';
+    const upTag = (drop.upgrade ?? 0) > 0 ? ` +${drop.upgrade}` : '';
+    emitFx(zone, {
+      kind: 'loot',
+      x: drop.x,
+      y: drop.y - 16,
+      text: `+${drop.quantity} ${rTag}${tpl?.name ?? 'Vật phẩm'}${upTag}`,
+    });
+  }
+
+  zone.drops.delete(dropId);
+  broadcastZone(zone, { type: 'drop:remove', dropId });
+  send(conn.ws, { type: 'player:self', player: p });
+  persistPlayerSnapshot(p);
+}
+
+function buildNpcDialog(npcId: number, p: PrivatePlayerData): NpcDialogPayload {
+  const dialog = buildNpcDialogBase(npcId, p);
+  const quest = getActiveQuestDef(p.task.taskId);
+  const isTargetNpc =
+    quest.questType === 'talk_npc' &&
+    (quest.targetNpcId === npcId || (quest.targetNpcId === 7 && npcId === 8));
+
+  if (isTargetNpc) {
+    const assistText = quest.npcAssist ? ` · Quà: ${quest.npcAssist.label}` : '';
+    dialog.options = [
+      {
+        id: 'quest_complete',
+        label: `📜 [NV #${quest.id + 1}] ${quest.name}${assistText}`,
+        action: 'quest_complete',
+      },
+      ...dialog.options,
+    ];
+    if (quest.storyText) {
+      dialog.greeting = `${quest.storyText}\n\n(${dialog.greeting})`;
+    }
+  }
+  return dialog;
+}
+
+function buildNpcDialogBase(npcId: number, p: PrivatePlayerData): NpcDialogPayload {
+  const tpl = getNpcTemplate(npcId);
+  const name = tpl?.name ?? 'NPC';
+
+  if (npcId === 12) {
+    const quest = getActiveQuestDef(p.task.taskId);
+    const taskText = `Nhiệm vụ hiện tại (#${quest.id + 1}/100): ${quest.name} — ${quest.targetLabel} (${p.task.count}/${quest.requiredCount}). Gợi ý: ${quest.locationHint}.`;
+    return {
+      npcId,
+      name,
+      greeting: `Chào ${p.name}! Ta là Trưởng làng Tajima. ${taskText}`,
+      options: [
+        { id: 'heal', label: 'Hồi phục sinh lực miễn phí', action: 'heal' },
+        { id: 'lb', label: 'Xem bảng xếp hạng cao thủ', action: 'leaderboard' },
+        { id: 'close', label: 'Tạm biệt', action: 'close' },
+      ],
+    };
+  }
+  if (npcId === 3) {
+    return {
+      npcId,
+      name,
+      greeting: 'Ta bán dược phẩm hồi HP và MP tinh chế. Con cần mua gì?',
+      options: [
+        { id: 'hp', label: 'Mua bình HP (Yên)', action: 'shop', storeType: 6 },
+        { id: 'food', label: 'Xem thức ăn nhanh', action: 'shop', storeType: 8 },
+        { id: 'heal', label: 'Băng bó miễn phí', action: 'heal' },
+        { id: 'close', label: 'Đóng', action: 'close' },
+      ],
+    };
+  }
+  if (npcId === 4) {
+    return {
+      npcId,
+      name,
+      greeting: 'Cơm nắm, Tempura nóng hổi đây! Ăn vào phục hồi cả HP lẫn MP.',
+      options: [
+        { id: 'food', label: 'Cửa hàng thức ăn', action: 'shop', storeType: 8 },
+        { id: 'close', label: 'Đóng', action: 'close' },
+      ],
+    };
+  }
+  if (npcId === 0) {
+    return {
+      npcId,
+      name,
+      greeting: `Binh khí sắc bén là linh hồn của Ninja. Mỗi môn phái chỉ dùng đúng loại vũ khí của mình! Ta cũng có bán Cuộn Chuyển Đổi Môn Phái (${CLASS_SWITCH_SCROLL_PRICE.toLocaleString('vi-VN')} Yên).`,
+      options: [
+        { id: 'wpn', label: 'Cửa hàng Binh khí & Cuộn Đổi Phái', action: 'shop', storeType: 2 },
+        { id: 'close', label: 'Đóng', action: 'close' },
+      ],
+    };
+  }
+  if (npcId === 1) {
+    return {
+      npcId,
+      name,
+      greeting: 'Y phục Ninja bền chắc sẽ giúp con giảm sát thương từ quái vật.',
+      options: [
+        { id: 'armor', label: 'Áo giáp', action: 'shop', storeType: 22 },
+        { id: 'pants', label: 'Quần', action: 'shop', storeType: 26 },
+        { id: 'gloves', label: 'Găng tay', action: 'shop', storeType: 24 },
+        { id: 'shoes', label: 'Giày', action: 'shop', storeType: 28 },
+        { id: 'close', label: 'Đóng', action: 'close' },
+      ],
+    };
+  }
+  if (npcId === 2) {
+    return {
+      npcId,
+      name,
+      greeting: 'Trang sức giúp tăng sinh lực và tỷ lệ chí mạng cho Ninja.',
+      options: [
+        { id: 'neck', label: 'Dây chuyền (Liên)', action: 'shop', storeType: 16 },
+        { id: 'ring', label: 'Nhẫn', action: 'shop', storeType: 17 },
+        { id: 'jade', label: 'Ngọc bội', action: 'shop', storeType: 18 },
+        { id: 'amulet', label: 'Phù hộ thân', action: 'shop', storeType: 19 },
+        { id: 'close', label: 'Đóng', action: 'close' },
+      ],
+    };
+  }
+  if (npcId === 6) {
+    return {
+      npcId,
+      name,
+      greeting: 'Mang đá nâng cấp và Yên đến đây, ta sẽ giúp con cường hóa trang bị lên +16!',
+      options: [
+        { id: 'up', label: 'Mở lò nâng cấp trang bị', action: 'upgrade' },
+        { id: 'close', label: 'Đóng', action: 'close' },
+      ],
+    };
+  }
+  if (npcId === 5) {
+    return {
+      npcId,
+      name,
+      greeting: 'Ta có thể lưu tọa độ hồi sinh và hồi phục thể lực cho con.',
+      options: [
+        { id: 'save', label: 'Lưu tọa độ hồi sinh tại đây', action: 'save' },
+        { id: 'heal', label: 'Hồi phục HP & MP', action: 'heal' },
+        { id: 'close', label: 'Đóng', action: 'close' },
+      ],
+    };
+  }
+  if (npcId === 9) {
+    const enrollTag = p.classId === 0
+      ? p.level >= 10 ? 'Nhập học' : 'Nhập học (Cần Lv.10)'
+      : 'Đổi sang';
+    const switchHint = p.classId !== 0 ? ' (Cần Cuộn Chuyển Đổi)' : '';
+    return {
+      npcId,
+      name,
+      greeting:
+        p.classId === 0
+          ? `Trường Hirosaki nổi tiếng về kiếm thuật và phi tiêu. ${p.level >= 10 ? 'Con đã đủ cấp 10, hãy chọn môn phái!' : 'Cần đạt Lv.10 (làm nhiệm vụ để lên cấp) mới có thể nhập học.'}`
+          : `Con đang theo học ${getClassTemplate(p.classId)?.name ?? 'môn phái khác'}. Muốn chuyển đổi hệ cần có Cuộn Chuyển Đổi Môn Phái (bán tại Kanata - ${CLASS_SWITCH_SCROLL_PRICE.toLocaleString('vi-VN')} Yên).`,
+      options: [
+        { id: 'c1', label: `${enrollTag} Ninja Kiếm (Hỏa)${p.classId !== 1 ? switchHint : ''}`, action: 'enroll', classId: 1 },
+        { id: 'c2', label: `${enrollTag} Ninja Phi Tiêu (Băng)${p.classId !== 2 ? switchHint : ''}`, action: 'enroll', classId: 2 },
+        { id: 'lb', label: 'Bảng xếp hạng', action: 'leaderboard' },
+        { id: 'close', label: 'Đóng', action: 'close' },
+      ],
+    };
+  }
+  if (npcId === 10) {
+    const enrollTag = p.classId === 0
+      ? p.level >= 10 ? 'Nhập học' : 'Nhập học (Cần Lv.10)'
+      : 'Đổi sang';
+    const switchHint = p.classId !== 0 ? ' (Cần Cuộn Chuyển Đổi)' : '';
+    return {
+      npcId,
+      name,
+      greeting:
+        p.classId === 0
+          ? `Trường Ookaza đào tạo Kunai và Cung thủ bậc thầy. ${p.level >= 10 ? 'Con đã sẵn sàng nhập học!' : 'Cần đạt Lv.10 mới có thể nhập học.'}`
+          : `Con đang theo học ${getClassTemplate(p.classId)?.name ?? 'môn phái khác'}. Muốn chuyển đổi hệ cần có Cuộn Chuyển Đổi Môn Phái (bán tại Kanata - ${CLASS_SWITCH_SCROLL_PRICE.toLocaleString('vi-VN')} Yên).`,
+      options: [
+        { id: 'c3', label: `${enrollTag} Ninja Kunai${p.classId !== 3 ? switchHint : ''}`, action: 'enroll', classId: 3 },
+        { id: 'c4', label: `${enrollTag} Ninja Cung${p.classId !== 4 ? switchHint : ''}`, action: 'enroll', classId: 4 },
+        { id: 'close', label: 'Đóng', action: 'close' },
+      ],
+    };
+  }
+  if (npcId === 11) {
+    const enrollTag = p.classId === 0
+      ? p.level >= 10 ? 'Nhập học' : 'Nhập học (Cần Lv.10)'
+      : 'Đổi sang';
+    const switchHint = p.classId !== 0 ? ' (Cần Cuộn Chuyển Đổi)' : '';
+    return {
+      npcId,
+      name,
+      greeting:
+        p.classId === 0
+          ? `Trường Haruna tinh thông Đao pháp và Quạt thuật gió mạnh mẽ! ${p.level >= 10 ? 'Con đã đủ cấp 10 để nhập học.' : 'Cần đạt Lv.10 mới có thể nhập học.'}`
+          : `Con đang theo học ${getClassTemplate(p.classId)?.name ?? 'môn phái khác'}. Muốn chuyển đổi hệ cần có Cuộn Chuyển Đổi Môn Phái (bán tại Kanata - ${CLASS_SWITCH_SCROLL_PRICE.toLocaleString('vi-VN')} Yên).`,
+      options: [
+        { id: 'c5', label: `${enrollTag} Ninja Đao (Hỏa)${p.classId !== 5 ? switchHint : ''}`, action: 'enroll', classId: 5 },
+        { id: 'c6', label: `${enrollTag} Ninja Quạt (Phong)${p.classId !== 6 ? switchHint : ''}`, action: 'enroll', classId: 6 },
+        { id: 'close', label: 'Đóng', action: 'close' },
+      ],
+    };
+  }
+  if (npcId === 7 || npcId === 8) {
+    return {
+      npcId,
+      name,
+      greeting: 'Ta sẽ đưa con di chuyển nhanh tới các ngôi trường, làng lớn và vùng đất luyện cấp cao!',
+      options: [
+        { id: 't22', label: 'Về Làng Tone', action: 'travel', mapId: 22 },
+        { id: 't1', label: 'Tới Trường Hirosaki (Kiếm / Tiêu)', action: 'travel', mapId: 1 },
+        { id: 't27', label: 'Tới Trường Haruna (Đao / Quạt)', action: 'travel', mapId: 27 },
+        { id: 't72', label: 'Tới Trường Ookaza (Kunai / Cung)', action: 'travel', mapId: 72 },
+        { id: 't10', label: 'Tới Làng Kojin', action: 'travel', mapId: 10 },
+        { id: 't33', label: 'Tới Thung Lũng Kuro (Lv.35+)', action: 'travel', mapId: 33 },
+        { id: 't36', label: 'Tới Cổ Mộ Bạch Long (Lv.45+)', action: 'travel', mapId: 36 },
+        { id: 't39', label: 'Tới Động Thủy Thạch (Hang Cựu Binh Lv.54+)', action: 'travel', mapId: 39 },
+        { id: 't42', label: 'Tới Rừng Bạch Dương Tuyết (Núi Tuyết Lv.63+)', action: 'travel', mapId: 42 },
+        { id: 't46', label: 'Tới Tuyệt Đỉnh Băng Phong (Lv.75+)', action: 'travel', mapId: 46 },
+        { id: 'close', label: 'Đóng', action: 'close' },
+      ],
+    };
+  }
+
+  const flavorGreetings: Record<number, string> = {
+    15: `Chào ${p.name}! Ta là Fujiwara. Vùng Cựu Binh Hang Động và Núi Tuyết phía đông ẩn giấu rất nhiều bãi luyện cấp từ Lv.48 tới Lv.78 đấy.`,
+    19: `Ta là Kirin của Làng Kojin. Chuẩn bị bình HP/MP đầy đủ trước khi bước vào Hang Đá Obake nhé!`,
+    24: `Xin chào ${p.name}, ta là Okanechan! Hãy chăm chỉ làm 100 nhiệm vụ để tích lũy Yên và Đá nâng cấp.`,
+    25: `Ta là Hiền nhân Rikudou. Khi kết hợp độ hiếm trang bị cao với cường hóa +12 trở lên, sức mạnh sẽ tăng vượt bậc!`,
+    26: `Ta là Goosho. Dù ở làng hay ở Thung Lũng Kuro tiền tuyến, ta luôn sẵn sàng tiếp tế cho các Ninja.`,
+    28: `Chào ${p.name}, ta là Shinwa. Quái cấp càng cao càng có cơ hội rơi Đá cấp 4–5 và đồ Lv.30–40 cực hiếm!`,
+    29: `Ánh trăng chiếu rọi Làng Tone... Chị Hằng luôn dõi theo và chúc phúc cho hành trình tu luyện của ${p.name}.`,
+    30: `Haha, may mắn sẽ mỉm cười với Ninja kiên trì nhất! Chúc ${p.name} sớm nhặt được trang bị Vàng Truyền Thuyết!`,
+  };
+
+  return {
+    npcId,
+    name,
+    greeting: flavorGreetings[npcId] ?? `Chào hiệp sĩ ${p.name}! Chúc con phiêu lưu vui vẻ trong thế giới Ninja School.`,
+    options: [
+      { id: 'heal', label: 'Hồi sức nhanh miễn phí', action: 'heal' },
+      { id: 'close', label: 'Đóng', action: 'close' },
+    ],
+  };
+}
+
+function canMobStepTo(map: MapTemplate, nextX: number, y: number, dir: number, isFlying: boolean): boolean {
+  const ts = map.tileSize;
+  const maxX = map.tmw * ts - 20;
+  if (nextX < 20 || nextX > maxX) return false;
+  const probeX = nextX + dir * 10;
+  const probeTx = Math.floor(probeX / ts);
+  if (probeTx < 0 || probeTx >= map.tmw) return false;
+
+  const waistTy = Math.floor((y - 10) / ts);
+  const chestTy = Math.floor((y - 22) / ts);
+  if (
+    isWallBlockingMove(getTileType(map, probeTx, waistTy), dir) ||
+    isWallBlockingMove(getTileType(map, probeTx, chestTy), dir)
+  ) {
+    return false;
+  }
+
+  if (!isFlying) {
+    const footTy = Math.floor((y + 4) / ts);
+    const footFlag = getTileType(map, probeTx, footTy);
+    if (!isWalkableSurface(footFlag)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Start authoritative 10Hz game simulation loop
+setInterval(() => {
+  const now = Date.now();
+
+  for (const zone of zones.values()) {
+    if (zone.players.size === 0) continue;
+
+    // 1. Active timed consumable effects (every 500ms) + passive HP/MP regen for alive players
+    for (const conn of zone.players.values()) {
+      const p = conn.player;
+      let dirty = false;
+
+      if (now - conn.lastEffectTickAt >= 500) {
+        conn.lastEffectTickAt = now;
+        const effects = getActiveEffects(p);
+        if (effects.length > 0) {
+          let tickHp = 0;
+          let tickMp = 0;
+          let removedBuff = false;
+          const remaining: ActiveEffect[] = [];
+          for (const eff of effects) {
+            if (eff.expiresAt <= now) {
+              dirty = true;
+              if (eff.kind === 'buff') removedBuff = true;
+              if (eff.kind === 'food') {
+                delete persistedEffects[p.id];
+                scheduleSavePersistedEffects();
+              }
+              continue;
+            }
+            remaining.push(eff);
+            if (p.hp > 0) {
+              tickHp += eff.hpPerTick || 0;
+              tickMp += eff.mpPerTick || 0;
+            }
+          }
+          p.activeEffects = remaining;
+          if (removedBuff && p.buffActiveUntil <= now) {
+            recomputePlayerStats(p);
+            broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+          }
+          if (p.hp > 0 && (tickHp > 0 || tickMp > 0)) {
+            const oldHp = p.hp;
+            const oldMp = p.mp;
+            p.hp = Math.min(p.maxHp, p.hp + tickHp);
+            p.mp = Math.min(p.maxMp, p.mp + tickMp);
+            if (p.hp !== oldHp || p.mp !== oldMp) dirty = true;
+          }
+        }
+      }
+
+      if (p.hp > 0 && now - conn.lastHpRegenAt >= 2500) {
+        conn.lastHpRegenAt = now;
+        const hpRegen = Math.max(4, Math.round(p.maxHp * 0.03)) + Math.round((p.hpRegen5s ?? 0) * 0.5);
+        const mpRegen = Math.max(4, Math.round(p.maxMp * 0.05)) + Math.round((p.mpRegen5s ?? 0) * 0.5);
+        if (p.hp < p.maxHp || p.mp < p.maxMp) {
+          p.hp = Math.min(p.maxHp, p.hp + hpRegen);
+          p.mp = Math.min(p.maxMp, p.mp + mpRegen);
+          dirty = true;
+        }
+      }
+
+      if (dirty) {
+        send(conn.ws, { type: 'player:self', player: p });
+      }
+    }
+
+    // 2. Mob respawn + patrol + aggro attacks
+    const changedMobs: MobRuntimeState[] = [];
+    for (const mob of zone.mobs.values()) {
+      if (!mob.alive) {
+        const respawnAt = zone.mobRespawnAt.get(mob.id) ?? 0;
+        if (now >= respawnAt) {
+          mob.alive = true;
+          mob.hp = mob.maxHp;
+          mob.x = mob.homeX;
+          mob.y = mob.homeY;
+          mob.targetPlayerId = null;
+          zone.mobRespawnAt.delete(mob.id);
+          changedMobs.push(mob);
+          if (mob.levelBoss > 0 && zone.players.size > 0) {
+            const tplRespawn = getMobTemplate(mob.templateId);
+            broadcastZone(zone, {
+              type: 'toast',
+              tone: 'warn',
+              text: `${mob.levelBoss >= 2 ? 'Đại Boss' : 'Boss'} ${tplRespawn?.name ?? 'Huyền thoại'} đã tái sinh!`,
+            });
+          }
+        }
+        continue;
+      }
+
+      const tpl = getMobTemplate(mob.templateId);
+      if (!tpl || mob.templateId === 0) continue; // Scarecrow stands still
+
+      // Check aggro target (bosses sense intruders from farther away)
+      const leashRange = mob.levelBoss > 0 ? 440 : 260;
+      const aggroRange = mob.levelBoss > 0 ? 220 : 110;
+      let target: ClientConn | undefined;
+      if (mob.targetPlayerId) {
+        const c = zone.players.get(mob.targetPlayerId);
+        if (c && c.player.hp > 0 && Math.hypot(c.player.x - mob.x, c.player.y - mob.y) < leashRange) {
+          target = c;
+        } else {
+          mob.targetPlayerId = null;
+        }
+      }
+
+      if (!target && tpl.isAttack) {
+        for (const c of zone.players.values()) {
+          if (c.player.hp <= 0) continue;
+          if (Math.hypot(c.player.x - mob.x, c.player.y - mob.y) < aggroRange) {
+            target = c;
+            mob.targetPlayerId = c.player.id;
+            break;
+          }
+        }
+      }
+
+      if (target) {
+        const dx = target.player.x - mob.x;
+        const dist = Math.abs(dx);
+        if (dist > 6) {
+          mob.dir = dx > 0 ? 1 : -1;
+        }
+        const hitDist = mob.levelBoss > 0 ? 52 : 34;
+        const atkCd = mob.levelBoss >= 2 ? 1250 : mob.levelBoss === 1 ? 1400 : 1500;
+        if (dist > hitDist) {
+          const nextX = mob.x + mob.dir * Math.min(dist - (hitDist - 4), tpl.speed * (mob.levelBoss > 0 ? 4.4 : 3.8));
+          if (canMobStepTo(zone.map, nextX, mob.y, mob.dir, Boolean(tpl.flying))) {
+            mob.x = nextX;
+            changedMobs.push(mob);
+          }
+        } else if (now - mob.attackAt >= atkCd) {
+          mob.attackAt = now;
+          const tp = target.player;
+          // Evasion (Né đòn) check from authentic gear options
+          const dodgeChance = Math.min(40, Math.max(0, (tp.evasion ?? 0) * 0.22 - mob.level * 0.15));
+          if (dodgeChance > 0 && Math.random() * 100 < dodgeChance) {
+            emitFx(zone, { kind: 'miss', x: tp.x, y: tp.y - 36, text: 'Né!' });
+          } else {
+            const bossAtkBonus = mob.levelBoss >= 2 ? 42 : mob.levelBoss === 1 ? 26 : 6;
+            const elemResist = ((tp.resistFire ?? 0) + (tp.resistIce ?? 0) + (tp.resistWind ?? 0)) / 3;
+            const totalResist = (tp.resistAll ?? 0) + elemResist * 0.4;
+            const mobDmg = Math.max(
+              4,
+              Math.round(mob.level * 5.2 + bossAtkBonus - tp.def * 0.48 - totalResist * 0.35),
+            );
+            tp.hp = Math.max(0, tp.hp - mobDmg);
+            emitFx(zone, { kind: 'damage', x: tp.x, y: tp.y - 36, text: `-${mobDmg}` });
+            // Reflect melee damage (Phản đòn cận chiến)
+            if ((tp.reflect ?? 0) > 0 && mob.alive) {
+              const refDmg = Math.max(1, Math.round(tp.reflect!));
+              mob.hp = Math.max(1, mob.hp - refDmg);
+              emitFx(zone, { kind: 'damage', x: mob.x, y: mob.y - 30, text: `Phản -${refDmg}` });
+              broadcastZone(zone, { type: 'mob:update', mob });
+            }
+            if (tp.hp <= 0) {
+              tp.state = 'dead';
+              send(target.ws, { type: 'toast', tone: 'error', text: 'Bạn đã kiệt sức! Bấm Hồi sinh để về làng.' });
+              broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(tp) });
+            }
+            send(target.ws, { type: 'player:self', player: tp });
+          }
+        }
+      } else {
+        // Gentle patrol around homeX without crossing walls or walking off cliffs
+        const moveStep = tpl.speed * 1.4;
+        const nextX = mob.x + mob.dir * moveStep;
+        const range = Math.max(40, tpl.rangeMove * 1.4);
+        if (!canMobStepTo(zone.map, nextX, mob.y, mob.dir, Boolean(tpl.flying))) {
+          mob.dir = mob.dir === 1 ? -1 : 1;
+        } else {
+          mob.x = nextX;
+          if (mob.x > mob.homeX + range) {
+            mob.x = mob.homeX + range;
+            mob.dir = -1;
+          } else if (mob.x < mob.homeX - range) {
+            mob.x = mob.homeX - range;
+            mob.dir = 1;
+          }
+          changedMobs.push(mob);
+        }
+      }
+    }
+
+    if (changedMobs.length > 0) {
+      broadcastZone(zone, { type: 'mobs:sync', mobs: changedMobs });
+    }
+
+    // 3. Expire old dropped items (60s)
+    for (const [id, drop] of zone.drops.entries()) {
+      if (now - drop.createdAt > 60000) {
+        zone.drops.delete(id);
+        broadcastZone(zone, { type: 'drop:remove', dropId: id });
+      }
+    }
+  }
+}, TICK_MS);
+
+export function getLivePlayerCount(): number {
+  return allClients.size;
+}
+
+export function getOnlinePlayersSnapshot(): Map<string, PrivatePlayerData> {
+  const out = new Map<string, PrivatePlayerData>();
+  for (const [id, conn] of allClients.entries()) {
+    out.set(id, conn.player);
+  }
+  return out;
+}
+
+export function getActiveZonesSummary() {
+  const list: Array<{
+    mapId: number;
+    mapName: string;
+    zoneId: number;
+    players: number;
+    aliveMobs: number;
+    totalMobs: number;
+    drops: number;
+  }> = [];
+  for (const z of zones.values()) {
+    let aliveMobs = 0;
+    for (const m of z.mobs.values()) {
+      if (m.alive) aliveMobs += 1;
+    }
+    list.push({
+      mapId: z.mapId,
+      mapName: z.map.name,
+      zoneId: z.zoneId,
+      players: z.players.size,
+      aliveMobs,
+      totalMobs: z.mobs.size,
+      drops: z.drops.size,
+    });
+  }
+  return list.sort((a, b) => b.players - a.players || a.mapId - b.mapId || a.zoneId - b.zoneId);
+}
+
+export function adminBroadcast(text: string): number {
+  const clean = text.trim().slice(0, 240);
+  if (!clean) return 0;
+  const msg: ChatMessage = {
+    id: `adm_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
+    channel: 'system',
+    senderId: 'admin',
+    senderName: '[Quản trị]',
+    text: clean,
+    timestamp: Date.now(),
+  };
+  broadcastWorld({ type: 'chat', msg });
+  broadcastWorld({ type: 'toast', tone: 'warn', text: `[Thông báo] ${clean}` });
+  return allClients.size;
+}
+
+export function adminKickPlayer(playerId: string, reason = 'Bạn đã bị ngắt kết nối bởi quản trị viên.'): boolean {
+  const conn = allClients.get(playerId);
+  if (!conn) return false;
+  try {
+    send(conn.ws, { type: 'toast', tone: 'error', text: reason });
+    send(conn.ws, { type: 'auth:error', message: reason });
+    conn.ws.close(4001, 'Kicked by admin');
+  } catch {
+    // ignore close error
+  }
+  unregisterClient(playerId, conn.ws);
+  return true;
+}
+
+export async function adminSyncLivePlayer(
+  playerId: string,
+  updater: (p: PrivatePlayerData) => void,
+): Promise<PrivatePlayerData | null> {
+  const conn = allClients.get(playerId);
+  if (!conn) return null;
+  updater(conn.player);
+  recomputePlayerStats(conn.player);
+  if (conn.player.hp > conn.player.maxHp) conn.player.hp = conn.player.maxHp;
+  if (conn.player.mp > conn.player.maxMp) conn.player.mp = conn.player.maxMp;
+  const zone = zones.get(zoneKey(conn.player.mapId, conn.player.zoneId));
+  if (zone) {
+    broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(conn.player) });
+  }
+  send(conn.ws, { type: 'player:self', player: conn.player });
+  send(conn.ws, { type: 'toast', tone: 'success', text: 'Quản trị viên đã cập nhật nhân vật của bạn.' });
+  await persistPlayerSnapshot(conn.player, true);
+  return conn.player;
+}
+
+export function adminTeleportPlayer(playerId: string, mapId: number): boolean {
+  const conn = allClients.get(playerId);
+  const map = getMap(mapId);
+  if (!conn || !map) return false;
+  joinZone(conn, mapId, 0, map.spawnX, map.spawnY);
+  send(conn.ws, { type: 'toast', tone: 'info', text: `Bạn đã được dịch chuyển đến ${map.name}.` });
+  return true;
+}
+
+export function adminRespawnAllMobs(): number {
+  let count = 0;
+  for (const zone of zones.values()) {
+    const revived: MobRuntimeState[] = [];
+    for (const mob of zone.mobs.values()) {
+      if (!mob.alive) {
+        mob.alive = true;
+        mob.hp = mob.maxHp;
+        mob.x = mob.homeX;
+        mob.y = mob.homeY;
+        mob.targetPlayerId = null;
+        zone.mobRespawnAt.delete(mob.id);
+        revived.push(mob);
+        count += 1;
+      }
+    }
+    if (revived.length > 0 && zone.players.size > 0) {
+      broadcastZone(zone, { type: 'mobs:sync', mobs: revived });
+    }
+  }
+  return count;
+}
+

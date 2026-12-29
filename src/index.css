@@ -1,0 +1,221 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --nso-wood-dark: #2a1c14;
+    --nso-wood: #3d281c;
+    --nso-wood-light: #5c3d2a;
+    --nso-parchment: #ecd8b4;
+    --nso-parchment-dark: #c9a976;
+    --nso-gold: #f4b942;
+    --nso-amber: #d97706;
+    --nso-ink: #1a110b;
+    --nso-hp: #dc2626;
+    --nso-mp: #2563eb;
+    --nso-exp: #eab308;
+  }
+
+  * {
+    box-sizing: border-box;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    overscroll-behavior: none;
+    touch-action: manipulation;
+    font-family: 'Be Vietnam Pro', system-ui, -apple-system, sans-serif;
+  }
+}
+
+@keyframes nso-rotate-phone {
+  0%, 15% {
+    transform: rotate(0deg);
+  }
+  50%, 75% {
+    transform: rotate(-90deg);
+  }
+  100% {
+    transform: rotate(0deg);
+  }
+}
+
+.animate-rotate-phone {
+  animation: nso-rotate-phone 2.4s ease-in-out infinite;
+}
+
+.font-display {
+  font-family: 'Baloo 2', system-ui, sans-serif;
+}
+
+.font-num {
+  font-family: 'JetBrains Mono', monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+.pixelated {
+  image-rendering: -moz-crisp-edges;
+  image-rendering: crisp-edges;
+  image-rendering: pixelated;
+}
+
+/* Classic Ninja School Online lacquer-wood panel aesthetic */
+.nso-panel {
+  background: linear-gradient(180deg, rgba(61, 40, 28, 0.96) 0%, rgba(36, 23, 16, 0.97) 100%);
+  border: 2px solid #9d6f3d;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 224, 166, 0.25),
+    inset 0 -2px 0 rgba(0, 0, 0, 0.45),
+    0 8px 24px rgba(0, 0, 0, 0.55);
+}
+
+.nso-slot {
+  background: linear-gradient(180deg, rgba(24, 15, 10, 0.88) 0%, rgba(44, 29, 20, 0.88) 100%);
+  border: 1.5px solid #7c5630;
+  box-shadow: inset 0 2px 4px rgba(0, 0, 0, 0.6);
+}
+
+.nso-slot-active {
+  border-color: #f4b942;
+  box-shadow:
+    inset 0 0 8px rgba(244, 185, 66, 0.35),
+    0 0 8px rgba(244, 185, 66, 0.3);
+}
+
+.nso-btn {
+  background: linear-gradient(180deg, #b8732a 0%, #864c16 100%);
+  border: 1.5px solid #f4c87a;
+  color: #fff6e5;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.7);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 236, 196, 0.4),
+    0 2px 4px rgba(0, 0, 0, 0.45);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), filter 120ms ease;
+}
+
+.nso-btn:hover:not(:disabled) {
+  filter: brightness(1.12);
+}
+
+.nso-btn:active:not(:disabled) {
+  transform: translateY(1px);
+  filter: brightness(0.95);
+}
+
+.nso-btn:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.nso-btn-secondary {
+  background: linear-gradient(180deg, #52392b 0%, #37241a 100%);
+  border: 1.5px solid #8a643c;
+  color: #f1dec0;
+  text-shadow: 0 1px 1px rgba(0, 0, 0, 0.65);
+  transition: transform 120ms cubic-bezier(0.16, 1, 0.3, 1), filter 120ms ease;
+}
+
+.nso-btn-secondary:hover:not(:disabled) {
+  filter: brightness(1.16);
+}
+
+/* Custom thin scrollbar for NSO panels */
+.nso-scroll::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+.nso-scroll::-webkit-scrollbar-track {
+  background: rgba(20, 13, 9, 0.5);
+  border-radius: 3px;
+}
+.nso-scroll::-webkit-scrollbar-thumb {
+  background: #7d5730;
+  border-radius: 3px;
+}
+.nso-scroll::-webkit-scrollbar-thumb:hover {
+  background: #a47644;
+}
+
+/* Smooth animated spinning border aura for high-upgrade equipment (+4 / +8 / +12 / +15) */
+@property --nso-aura-angle {
+  syntax: '<angle>';
+  initial-value: 0deg;
+  inherits: false;
+}
+
+@keyframes nso-aura-spin {
+  to {
+    --nso-aura-angle: 360deg;
+  }
+}
+
+.nso-aura-frame {
+  position: relative;
+  border-radius: 0.5rem;
+  z-index: 0;
+}
+
+.nso-aura-frame::before {
+  content: '';
+  position: absolute;
+  inset: -2px;
+  border-radius: inherit;
+  padding: 2px;
+  background: conic-gradient(
+    from var(--nso-aura-angle),
+    transparent 0deg,
+    var(--nso-aura-color, #38bdf8) 55deg,
+    var(--nso-aura-peak, #e0f2fe) 85deg,
+    transparent 130deg,
+    transparent 180deg,
+    var(--nso-aura-color, #38bdf8) 235deg,
+    var(--nso-aura-peak, #e0f2fe) 265deg,
+    transparent 310deg
+  );
+  -webkit-mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  -webkit-mask-composite: xor;
+  mask: linear-gradient(#fff 0 0) content-box, linear-gradient(#fff 0 0);
+  mask-composite: exclude;
+  pointer-events: none;
+  z-index: 2;
+  animation: nso-aura-spin 2.6s linear infinite;
+}
+
+.nso-aura-blue {
+  --nso-aura-color: #38bdf8;
+  --nso-aura-peak: #e0f2fe;
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.42);
+}
+
+.nso-aura-purple {
+  --nso-aura-color: #c084fc;
+  --nso-aura-peak: #f3e8ff;
+  box-shadow: 0 0 10px rgba(192, 132, 252, 0.5);
+}
+
+.nso-aura-red {
+  --nso-aura-color: #ef4444;
+  --nso-aura-peak: #fecaca;
+  box-shadow: 0 0 12px rgba(239, 68, 68, 0.58);
+}
+
+.nso-aura-red::before {
+  animation-duration: 2.0s;
+}
+
+.nso-aura-gold {
+  --nso-aura-color: #facc15;
+  --nso-aura-peak: #ffffff;
+  box-shadow: 0 0 15px rgba(250, 204, 21, 0.72), 0 0 6px rgba(251, 146, 60, 0.55);
+}
+
+.nso-aura-gold::before {
+  animation-duration: 1.55s;
+}
+

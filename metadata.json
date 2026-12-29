@@ -1,0 +1,6 @@
+{
+  "name": "Ninja School Online",
+  "description": "Game nhập vai Ninja School Online chơi trực tuyến trên nền tảng web với đầy đủ bản đồ, quái vật, NPC, kỹ năng 6 phái, trang bị, nhiệm vụ và máy chủ multiplayer thời gian thực.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
