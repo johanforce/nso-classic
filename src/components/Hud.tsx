@@ -15,8 +15,6 @@ import {
   Swords,
   Trophy,
   User,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import type {
@@ -46,8 +44,6 @@ interface HudProps {
   mobs: MobRuntimeState[];
   selectedMob: MobRuntimeState | null;
   chatMessages: ChatMessage[];
-  muted: boolean;
-  onToggleMute: () => void;
   onOpenPanel: (panel: ActivePanel) => void;
   onOpenAdmin: () => void;
   onLogout: () => void;
@@ -65,6 +61,8 @@ interface HudProps {
   isMobile: boolean;
   isFullscreen: boolean;
   cooldowns: Record<number, number>;
+  fps: number;
+  pingMs: number | null;
   onRequestLandscape: () => void;
 }
 
@@ -78,8 +76,6 @@ export default function Hud({
   mobs,
   selectedMob,
   chatMessages,
-  muted,
-  onToggleMute,
   onOpenPanel,
   onOpenAdmin,
   onLogout,
@@ -97,6 +93,8 @@ export default function Hud({
   isMobile,
   isFullscreen,
   cooldowns,
+  fps,
+  pingMs,
   onRequestLandscape,
 }: HudProps) {
   const miniRef = useRef<HTMLCanvasElement | null>(null);
@@ -181,6 +179,15 @@ export default function Hud({
   }
 
   const pendingUnspentPoints = player.potentialPoints + player.skillPoints;
+  const fpsTone = fps >= 50 ? 'text-[#4ade80]' : fps >= 30 ? 'text-[#facc15]' : 'text-[#f87171]';
+  const pingTone =
+    pingMs === null
+      ? 'text-[#cbb08c]'
+      : pingMs < 80
+        ? 'text-[#4ade80]'
+        : pingMs < 160
+          ? 'text-[#facc15]'
+          : 'text-[#f87171]';
 
   // Dedicated streamlined Mobile MOBA HUD (Desktop web UI below remains completely untouched)
   if (isMobile) {
@@ -339,8 +346,9 @@ export default function Hud({
             </div>
           )}
 
-          {/* Top-Right: Map Tag + Fullscreen Rotate + Single Menu/Info Hub Icon */}
-          <div className="pointer-events-auto flex items-center gap-1.5">
+          {/* Top-Right: Map Tag + Fullscreen Rotate + Chat + Menu + FPS/Ping */}
+          <div className="pointer-events-auto flex flex-col items-end gap-1">
+            <div className="flex items-center gap-1.5">
             <button
               type="button"
               onClick={() => onOpenPanel('worldmap')}
@@ -399,6 +407,12 @@ export default function Hud({
                 </span>
               )}
             </button>
+            </div>
+            <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#1a110b]/82 border border-[#7c5630]/75 text-[10px] font-num font-semibold shadow-sm">
+              <span className={fpsTone}>FPS {fps}</span>
+              <span className="text-[#6e4c2d]" aria-hidden="true">|</span>
+              <span className={pingTone}>{pingMs === null ? 'Ping --' : `${pingMs}ms`}</span>
+            </div>
           </div>
         </div>
 
@@ -566,12 +580,10 @@ export default function Hud({
             map={map}
             zoneId={zoneId}
             zoneCounts={zoneCounts}
-            muted={muted}
             isFullscreen={isFullscreen}
             onClose={() => setMobileMenuOpen(false)}
             onOpenPanel={onOpenPanel}
             onSwitchZone={onSwitchZone}
-            onToggleMute={onToggleMute}
             onRequestLandscape={onRequestLandscape}
             onOpenAdmin={onOpenAdmin}
             onLogout={onLogout}
@@ -744,6 +756,11 @@ export default function Hud({
               title="Mở bản đồ thế giới (M)"
             >
               <canvas ref={miniRef} width={162} height={68} className="block w-full h-[68px]" />
+              <span className="absolute bottom-0.5 left-1 text-[9px] font-num font-bold drop-shadow bg-[#140e09]/65 px-1 rounded">
+                <span className={fpsTone}>{fps} FPS</span>
+                <span className="text-[#8a6e51] mx-0.5">·</span>
+                <span className={pingTone}>{pingMs === null ? '--' : `${pingMs}ms`}</span>
+              </span>
               <span className="absolute bottom-0.5 right-1 text-[9px] font-num text-[#fef08a]/90 drop-shadow">
                 {players.length} người
               </span>
@@ -796,14 +813,6 @@ export default function Hud({
               title="Quản trị máy chủ"
             >
               <Shield className="w-4 h-4 text-[#ffd97d]" />
-            </button>
-            <button
-              type="button"
-              onClick={onToggleMute}
-              className="nso-btn-secondary w-8 h-8 rounded-lg flex items-center justify-center"
-              title={muted ? 'Bật âm thanh' : 'Tắt âm thanh'}
-            >
-              {muted ? <VolumeX className="w-4 h-4 text-[#cbd5e1]" /> : <Volume2 className="w-4 h-4 text-[#ffd97d]" />}
             </button>
             <button
               type="button"

@@ -179,7 +179,7 @@ function drawParallaxBackground(
   // Authentic NSO background PNGs are x4 retina; convert to world-zoomed pixel size cleanly
   const bgScale = zoom / 4;
 
-  // Cave & Ice Cave maps tile the official stone wall textures (bg34, bg04) across the whole cavern backdrop
+  // Cave & Ice Cave maps tile the official stone wall textures (bg34, bg04) with cached patterns for crisp 60fps rendering
   if (bgID === 6) {
     ctx.save();
     ctx.imageSmoothingEnabled = false;
@@ -190,17 +190,19 @@ function drawParallaxBackground(
     for (const spec of caveSpecs) {
       const img = getBgLayer(6, spec.layer);
       if (!img) continue;
-      const dw = Math.max(48, Math.round(img.naturalWidth * bgScale));
-      const dh = Math.max(48, Math.round(img.naturalHeight * bgScale));
-      const scrollX = ((Math.floor(camX * zoom * spec.speed) % dw) + dw) % dw;
+      const pattern = ctx.createPattern(img, 'repeat');
+      if (!pattern) continue;
+      const patScale = Math.max(0.5, bgScale * 1.35);
+      const tileW = Math.max(48, img.naturalWidth * patScale);
+      const scrollX = ((camX * zoom * spec.speed) % tileW + tileW) % tileW;
+      ctx.save();
       ctx.globalAlpha = spec.alpha;
-      for (let y = 0; y < viewH + dh; y += dh) {
-        for (let x = -scrollX; x < viewW + dw; x += dw) {
-          ctx.drawImage(img, Math.floor(x), Math.floor(y), dw + 1, dh + 1);
-        }
-      }
+      ctx.translate(-scrollX, 0);
+      ctx.scale(patScale, patScale);
+      ctx.fillStyle = pattern;
+      ctx.fillRect(0, 0, (viewW + scrollX + tileW) / patScale, viewH / patScale);
+      ctx.restore();
     }
-    ctx.globalAlpha = 1;
     // Soft blue cavern tint for ice caves, deep warm shadow vignette for stone caves
     const cavOverlay = ctx.createLinearGradient(0, 0, 0, viewH);
     if (zoneTheme === 'ice_cave') {
@@ -1158,30 +1160,26 @@ export function renderGameWorld(
   if (map.zoneTheme === 'snow' || map.zoneTheme === 'ice_cave' || map.zoneTheme === 'cave') {
     const worldW = map.tmw * map.tileSize;
     const worldH = map.tmh * map.tileSize;
-    const count = map.zoneTheme === 'snow' ? 46 : map.zoneTheme === 'ice_cave' ? 32 : 24;
+    const count = map.zoneTheme === 'snow' ? 36 : map.zoneTheme === 'ice_cave' ? 24 : 18;
     ctx.save();
     for (let i = 0; i < count; i++) {
       const seed = i * 131.7 + 19;
       if (map.zoneTheme === 'cave') {
         const px = ((seed * 17.3 + Math.sin(time * 0.001 + i) * 14) % worldW + worldW) % worldW;
         const py = ((seed * 11.9 - time * 0.009) % worldH + worldH) % worldH;
-        const r = 1.0 + (i % 3) * 0.45;
+        const s = 1.6 + (i % 3) * 0.6;
         ctx.globalAlpha = 0.18 + 0.25 * Math.abs(Math.sin(time * 0.0025 + i));
         ctx.fillStyle = i % 3 === 0 ? '#fde68a' : '#94a3b8';
-        ctx.beginPath();
-        ctx.arc(px, py, r, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.fillRect(px, py, s, s);
       } else {
         const windDrift = map.zoneTheme === 'snow' ? 0.018 : 0.006;
         const fallSpeed = map.zoneTheme === 'snow' ? 0.028 + (i % 4) * 0.006 : 0.018 + (i % 3) * 0.005;
         const px = ((seed * 19.7 + time * windDrift + Math.sin(time * 0.0018 + i) * 12) % worldW + worldW) % worldW;
         const py = ((seed * 13.1 + time * fallSpeed) % worldH + worldH) % worldH;
-        const r = map.zoneTheme === 'snow' ? 1.3 + (i % 3) * 0.65 : 1.2 + (i % 2) * 0.55;
+        const s = map.zoneTheme === 'snow' ? 2.0 + (i % 3) * 0.9 : 1.8 + (i % 2) * 0.8;
         ctx.globalAlpha = map.zoneTheme === 'snow' ? 0.45 + 0.35 * Math.abs(Math.sin(time * 0.002 + i)) : 0.35 + 0.35 * Math.abs(Math.sin(time * 0.003 + i));
         ctx.fillStyle = map.zoneTheme === 'ice_cave' ? '#bae6fd' : '#ffffff';
-        ctx.beginPath();
-        ctx.arc(px, py, r, 0, Math.PI * 2);
-        ctx.fill();
+        ctx.fillRect(px, py, s, s);
       }
     }
     ctx.restore();

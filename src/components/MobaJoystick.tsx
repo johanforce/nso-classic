@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import { nsoAudio } from '../game/audio.ts';
 
 interface MobaJoystickProps {
   onDirectionChange: (dir: { left: boolean; right: boolean; down: boolean; up: boolean }) => void;
@@ -93,7 +92,6 @@ export default function MobaJoystick({ onDirectionChange, onJump }: MobaJoystick
     if (activePointerIdRef.current !== null) return;
     e.preventDefault();
     e.stopPropagation();
-    nsoAudio.unlock();
 
     const rect = padRef.current?.getBoundingClientRect();
     if (!rect) return;

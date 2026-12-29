@@ -1,7 +1,6 @@
 import { useState } from 'react';
 import { Shield } from 'lucide-react';
 import { getHeadPortraitUrl } from '../game/assets.ts';
-import { nsoAudio } from '../game/audio.ts';
 import { signInWithGoogle } from '../lib/firebase.ts';
 import type { PrivatePlayerData } from '../../shared/types.ts';
 
@@ -23,8 +22,6 @@ export default function AuthScreen({ onAuthenticated, onOpenAdmin }: AuthScreenP
 
   async function submitAuth(e: React.FormEvent) {
     e.preventDefault();
-    nsoAudio.unlock();
-    nsoAudio.playSfx('click');
     setError(null);
     setPendingNotice(null);
     setLoading(true);
@@ -59,8 +56,6 @@ export default function AuthScreen({ onAuthenticated, onOpenAdmin }: AuthScreenP
   }
 
   async function handleGoogleLogin() {
-    nsoAudio.unlock();
-    nsoAudio.playSfx('click');
     setError(null);
     setPendingNotice(null);
     setLoading(true);

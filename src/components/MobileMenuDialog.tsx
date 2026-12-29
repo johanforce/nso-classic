@@ -10,8 +10,6 @@ import {
   Shield,
   Trophy,
   User,
-  Volume2,
-  VolumeX,
   X,
 } from 'lucide-react';
 import type { MapTemplate, PrivatePlayerData } from '../../shared/types.ts';
@@ -23,12 +21,10 @@ interface MobileMenuDialogProps {
   map: MapTemplate;
   zoneId: number;
   zoneCounts: number[];
-  muted: boolean;
   isFullscreen: boolean;
   onClose: () => void;
   onOpenPanel: (panel: ActivePanel) => void;
   onSwitchZone: (zone: number) => void;
-  onToggleMute: () => void;
   onRequestLandscape: () => void;
   onOpenAdmin: () => void;
   onLogout: () => void;
@@ -39,12 +35,10 @@ export default function MobileMenuDialog({
   map,
   zoneId,
   zoneCounts,
-  muted,
   isFullscreen,
   onClose,
   onOpenPanel,
   onSwitchZone,
-  onToggleMute,
   onRequestLandscape,
   onOpenAdmin,
   onLogout,
@@ -116,14 +110,6 @@ export default function MobileMenuDialog({
             >
               <Maximize2 className="w-3.5 h-3.5" />
               {isFullscreen ? 'Xoay ngang' : 'Toàn màn hình'}
-            </button>
-            <button
-              type="button"
-              onClick={onToggleMute}
-              className="nso-btn-secondary min-w-[40px] min-h-[40px] rounded-lg flex items-center justify-center"
-              title={muted ? 'Bật âm thanh' : 'Tắt âm thanh'}
-            >
-              {muted ? <VolumeX className="w-4 h-4 text-[#cbd5e1]" /> : <Volume2 className="w-4 h-4 text-[#ffd97d]" />}
             </button>
             <button
               type="button"

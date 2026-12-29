@@ -18,7 +18,6 @@ import GameModal from './components/GameModal.tsx';
 import Hud, { type ActivePanel } from './components/Hud.tsx';
 import { useMobileGameMode } from './hooks/useMobileGameMode.ts';
 import { preloadCoreAssets, preloadSkillAssets } from './game/assets.ts';
-import { nsoAudio } from './game/audio.ts';
 import {
   checkWaypointHit,
   getNearbyWaypointIds,
@@ -59,11 +58,12 @@ export default function App() {
   const [activeStoreType, setActiveStoreType] = useState<number | null>(null);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [muted, setMuted] = useState(false);
   const [showAdmin, setShowAdmin] = useState(false);
   const [adminToken, setAdminToken] = useState<string | null>(null);
   const [cooldowns, setCooldowns] = useState<Record<number, number>>({});
   const [dismissedPortraitPrompt, setDismissedPortraitPrompt] = useState(false);
+  const [fps, setFps] = useState(60);
+  const [pingMs, setPingMs] = useState<number | null>(null);
 
   const { isMobile, isPortrait, isFullscreen, requestLandscapeFullscreen } = useMobileGameMode();
 
@@ -103,6 +103,7 @@ export default function App() {
   const lastWaypointRef = useRef(0);
   const spawnBlockedWaypointsRef = useRef<Set<number>>(new Set());
   const lastMobUiSyncRef = useRef(0);
+  const fpsCounterRef = useRef({ frames: 0, lastAt: 0 });
 
   const pushToast = useCallback((text: string, tone: ToastItem['tone'] = 'info') => {
     const id = `t_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
@@ -153,11 +154,9 @@ export default function App() {
     setActivePanel(null);
     setNpcDialog(null);
     setActiveStoreType(null);
-    nsoAudio.playBgmForMap(-1);
   }, []);
 
   const handleLogout = useCallback(async () => {
-    nsoAudio.playSfx('click');
     const curToken = token;
     resetClientSession();
     if (curToken) {
@@ -172,7 +171,6 @@ export default function App() {
   // Load game catalog once at startup
   useEffect(() => {
     preloadCoreAssets();
-    nsoAudio.playBgmForMap(-1);
     fetch('/api/game/catalog')
       .then((r) => r.json())
       .then((data: GameCatalog) => {
@@ -212,9 +210,18 @@ export default function App() {
     const ws = new WebSocket(wsUrl);
     wsRef.current = ws;
 
+    const sendPing = () => {
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: 'ping', ts: Math.round(performance.now()) }));
+      }
+    };
+
     ws.onopen = () => {
       ws.send(JSON.stringify({ type: 'auth', token }));
+      sendPing();
     };
+
+    const pingIntervalId = window.setInterval(sendPing, 2000);
 
     ws.onmessage = (event) => {
       let msg: ServerWsMessage;
@@ -242,7 +249,6 @@ export default function App() {
           setZoneCounts(msg.zoneCounts);
           selfRef.current = msg.self;
           setPlayer(msg.self);
-          nsoAudio.playBgmForMap(msg.map.id);
 
           // Sync physics body to server spawn
           physicsRef.current = {
@@ -312,15 +318,11 @@ export default function App() {
         }
 
         case 'player:self': {
-          const prevLevel = selfRef.current?.level ?? msg.player.level;
           selfRef.current = msg.player;
           setPlayer(msg.player);
           const selfPub = playersRef.current.get(msg.player.id);
           if (selfPub) {
             Object.assign(selfPub, msg.player);
-          }
-          if (msg.player.level > prevLevel) {
-            nsoAudio.playSfx('levelup');
           }
           break;
         }
@@ -353,6 +355,8 @@ export default function App() {
 
         case 'mob:update': {
           const prevMob = mobsRef.current.get(msg.mob.id);
+          const nowMob = performance.now();
+          const aliveChanged = Boolean(prevMob && prevMob.alive !== msg.mob.alive);
           if (prevMob && prevMob.alive && !msg.mob.alive) {
             const selfX = selfRef.current ? physicsRef.current.x : msg.mob.x;
             mobDeathAnimsRef.current.push({
@@ -363,14 +367,23 @@ export default function App() {
               knockDir: msg.mob.x >= selfX ? 1 : -1,
               startX: prevMob.x,
               startY: prevMob.y,
-              startAt: performance.now(),
+              startAt: nowMob,
             });
             if (mobDeathAnimsRef.current.length > 24) {
               mobDeathAnimsRef.current.splice(0, mobDeathAnimsRef.current.length - 24);
             }
           }
           mobsRef.current.set(msg.mob.id, msg.mob);
-          setMobs(Array.from(mobsRef.current.values()));
+          // Only push React state immediately for the selected target or death/respawn;
+          // throttle background mob updates to prevent full-tree re-render lag spikes.
+          if (
+            aliveChanged ||
+            msg.mob.id === selectedMobRef.current ||
+            nowMob - lastMobUiSyncRef.current > 250
+          ) {
+            lastMobUiSyncRef.current = nowMob;
+            setMobs(Array.from(mobsRef.current.values()));
+          }
           break;
         }
 
@@ -444,12 +457,19 @@ export default function App() {
           selfRef.current = msg.player;
           setPlayer(msg.player);
           pushToast(msg.message, msg.success ? 'success' : 'warn');
-          if (msg.success) nsoAudio.playSfx('levelup');
           break;
 
         case 'leaderboard':
           setLeaderboard(msg.entries);
           break;
+
+        case 'pong': {
+          const rtt = Math.max(0, Math.round(performance.now() - msg.ts));
+          if (rtt < 15000) {
+            setPingMs(rtt);
+          }
+          break;
+        }
       }
     };
 
@@ -457,9 +477,11 @@ export default function App() {
       if (wsRef.current === ws) {
         wsRef.current = null;
       }
+      setPingMs(null);
     };
 
     return () => {
+      window.clearInterval(pingIntervalId);
       ws.close();
       wsRef.current = null;
     };
@@ -509,7 +531,6 @@ export default function App() {
         selfPub.lastSkillId = skillId;
         selfPub.state = 'attack';
       }
-      nsoAudio.playSfx('attack', p.classId);
 
       // Auto-select nearest alive mob if none selected or out of range
       let targetId = selectedMobRef.current;
@@ -557,7 +578,6 @@ export default function App() {
         state: body.state,
       });
       sendWs({ type: 'pickup', dropId: bestId });
-      nsoAudio.playSfx('click');
     }
   }, [sendWs]);
 
@@ -576,7 +596,6 @@ export default function App() {
     if (bestId !== null) {
       setSelectedNpcId(bestId);
       sendWs({ type: 'npc:interact', npcId: bestId });
-      nsoAudio.playSfx('click');
     }
   }, [sendWs]);
 
@@ -588,7 +607,6 @@ export default function App() {
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (tag === 'INPUT' || tag === 'TEXTAREA') return;
 
-      nsoAudio.unlock();
       const k = e.key.toLowerCase();
 
       if (k === 'escape') {
@@ -612,11 +630,9 @@ export default function App() {
         if (stid !== null && stid !== undefined) triggerAttack(stid);
       }
       if (k === 'q') {
-        nsoAudio.playSfx('potion');
         sendWs({ type: 'potion:quick', kind: 'hp' });
       }
       if (k === 'r') {
-        nsoAudio.playSfx('potion');
         sendWs({ type: 'potion:quick', kind: 'mp' });
       }
       if (k === 'f') pickupNearestDrop();
@@ -799,6 +815,21 @@ export default function App() {
         }
       }
 
+      // Update smoothed FPS readout roughly twice per second (avoids extra React renders)
+      const fpsTrack = fpsCounterRef.current;
+      if (fpsTrack.lastAt === 0) {
+        fpsTrack.lastAt = now;
+        fpsTrack.frames = 0;
+      }
+      fpsTrack.frames += 1;
+      const elapsedFps = now - fpsTrack.lastAt;
+      if (elapsedFps >= 500) {
+        const nextFps = Math.max(1, Math.round((fpsTrack.frames * 1000) / elapsedFps));
+        setFps(nextFps);
+        fpsTrack.frames = 0;
+        fpsTrack.lastAt = now;
+      }
+
       rafId = requestAnimationFrame(frame);
     }
 
@@ -809,7 +840,6 @@ export default function App() {
   // Canvas click targeting (Mob / NPC / Drop)
   const handleCanvasClick = useCallback(
     (e: React.MouseEvent<HTMLCanvasElement>) => {
-      nsoAudio.unlock();
       const mp = mapRef.current;
       const me = selfRef.current;
       if (!mp || !me) return;
@@ -833,7 +863,6 @@ export default function App() {
             state: body.state,
           });
           sendWs({ type: 'pickup', dropId: drop.id });
-          nsoAudio.playSfx('click');
           return;
         }
       }
@@ -843,7 +872,6 @@ export default function App() {
         if (Math.hypot(npc.x - worldX, npc.y - 24 - worldY) < 34) {
           setSelectedNpcId(npc.id);
           sendWs({ type: 'npc:interact', npcId: npc.id });
-          nsoAudio.playSfx('click');
           return;
         }
       }
@@ -956,7 +984,6 @@ export default function App() {
               <button
                 type="button"
                 onClick={async () => {
-                  nsoAudio.unlock();
                   await requestLandscapeFullscreen();
                 }}
                 className="w-full min-h-[44px] nso-btn rounded-xl text-sm font-bold flex items-center justify-center gap-2"
@@ -986,29 +1013,23 @@ export default function App() {
         mobs={mobs}
         selectedMob={selectedMob}
         chatMessages={chatMessages}
-        muted={muted}
-        onToggleMute={() => setMuted(nsoAudio.toggleMute())}
         onOpenPanel={(panel) => {
-          nsoAudio.playSfx('click');
           if (panel === 'leaderboard') {
             sendWs({ type: 'leaderboard:get' });
           }
           setActivePanel((cur) => (cur === panel ? null : panel));
         }}
         onOpenAdmin={() => {
-          nsoAudio.playSfx('click');
           setShowAdmin(true);
         }}
         onLogout={handleLogout}
         onSwitchZone={(z) => sendWs({ type: 'zone:switch', zoneId: z })}
         onAttack={triggerAttack}
         onQuickPotion={(kind) => {
-          nsoAudio.playSfx('potion');
           sendWs({ type: 'potion:quick', kind });
         }}
         onSendChat={(text, channel) => {
           if (text.trim().toLowerCase() === 'shopan') {
-            nsoAudio.playSfx('click');
             setActivePanel('secretshop');
             return;
           }
@@ -1024,6 +1045,8 @@ export default function App() {
         isMobile={isMobile}
         isFullscreen={isFullscreen}
         cooldowns={cooldowns}
+        fps={fps}
+        pingMs={pingMs}
         onRequestLandscape={() => {
           void requestLandscapeFullscreen();
         }}
@@ -1038,35 +1061,27 @@ export default function App() {
         leaderboard={leaderboard}
         onClose={() => setActivePanel(null)}
         onUseItem={(uid) => {
-          nsoAudio.playSfx('click');
           sendWs({ type: 'item:use', uid });
         }}
         onUnequip={(slot) => {
-          nsoAudio.playSfx('click');
           sendWs({ type: 'item:unequip', slot });
         }}
         onSellItem={(uid) => {
-          nsoAudio.playSfx('click');
           sendWs({ type: 'item:sell', uid });
         }}
         onDropItem={(uid) => {
-          nsoAudio.playSfx('click');
           sendWs({ type: 'item:drop', uid });
         }}
         onAddStat={(stat, amount) => {
-          nsoAudio.playSfx('click');
           sendWs({ type: 'stat:add', stat, amount });
         }}
         onAddSkillPoint={(skillTemplateId) => {
-          nsoAudio.playSfx('click');
           sendWs({ type: 'skill:addPoint', skillTemplateId });
         }}
         onBindHotbar={(slot, skillTemplateId) => {
-          nsoAudio.playSfx('click');
           sendWs({ type: 'hotbar:set', slot, skillTemplateId });
         }}
         onNpcOption={(opt) => {
-          nsoAudio.playSfx('click');
           if (opt.action === 'close') {
             setActivePanel(null);
           } else if (opt.action === 'shop' && opt.storeType !== undefined) {
@@ -1089,18 +1104,15 @@ export default function App() {
           }
         }}
         onBuyItem={(storeType, templateId, qty) => {
-          nsoAudio.playSfx('click');
           sendWs({ type: 'shop:buy', storeType, templateId, quantity: qty });
         }}
         onSecretBuy={(templateId, qty, rarity, upgrade) => {
-          nsoAudio.playSfx('click');
           sendWs({ type: 'secretshop:buy', templateId, quantity: qty, rarity, upgrade });
         }}
         onUpgrade={(equipUid, stoneUid, useInsurance) => {
           sendWs({ type: 'upgrade', equipUid, stoneUid, useInsurance });
         }}
         onTravel={(mapId) => {
-          nsoAudio.playSfx('click');
           sendWs({ type: 'travel', mapId });
         }}
       />
