@@ -167,8 +167,15 @@ export function getUpgradeAuraClass(upgrade?: number | null): string {
 
 export type BagCategory = 'all' | 'equip' | 'stone' | 'consumable';
 
+export const MAX_BAG_SLOTS = 42;
+export const MAX_ITEM_STACK = 99;
+
 export function isEquippableItemType(itemType: number): boolean {
-  return (itemType >= 0 && itemType <= 9) || itemType === 10 || itemType === 11;
+  return (itemType >= 0 && itemType <= 9) || itemType === 10 || itemType === 11 || itemType === 12;
+}
+
+export function isStackableItemType(itemType: number): boolean {
+  return !isEquippableItemType(itemType) && itemType !== 19;
 }
 
 export function getItemBagCategory(itemType: number): Exclude<BagCategory, 'all'> {

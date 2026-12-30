@@ -24,7 +24,14 @@ import {
   sessions,
   users,
 } from '../src/db/schema.ts';
-import { createItemInstance, findGroundY, getMap, recomputePlayerStats } from './gameData.ts';
+import {
+  consolidateStackableBag,
+  createItemInstance,
+  findGroundY,
+  getMap,
+  getSkillTemplate,
+  recomputePlayerStats,
+} from './gameData.ts';
 
 export interface SessionInfo {
   tokenHash: string;
@@ -136,6 +143,7 @@ export function createStarterPlayer(opts: {
       '9': null,
       '10': null,
       '11': null,
+      '12': null,
     },
     bag: [
       createItemInstance(13, 15, 0, [], 0, false),
@@ -146,7 +154,7 @@ export function createStarterPlayer(opts: {
       createItemInstance(2, 1, 0, [], 0, false),
     ],
     skills: [{ templateId: 0, point: 1 }],
-    hotbar: [0, null, null, null, null],
+    hotbar: [null, null, null, null, null],
     task: {
       taskId: 0,
       step: 0,
@@ -178,6 +186,7 @@ function emptyEquipment(): Record<string, ItemInstance | null> {
     '9': null,
     '10': null,
     '11': null,
+    '12': null,
   };
 }
 
@@ -206,10 +215,19 @@ function hydratePlayer(
       bag.push(inst);
     }
   }
+  const consolidatedBag = consolidateStackableBag(bag);
 
-  const hotbar = Array.isArray(pRow.hotbarJson)
+  const rawHotbar = Array.isArray(pRow.hotbarJson)
     ? [...pRow.hotbarJson, null, null, null, null, null].slice(0, 5)
-    : [0, null, null, null, null];
+    : [null, null, null, null, null];
+  const learnedMap = new Map(skillRows.map((s) => [s.templateId, s.point]));
+  const hotbar = rawHotbar.map((stid) => {
+    if (stid === null || stid === undefined || stid === 0) return null;
+    const pt = learnedMap.get(Number(stid)) ?? 0;
+    const tpl = getSkillTemplate(Number(stid));
+    if (pt <= 0 || !tpl || tpl.type === 0) return null;
+    return Number(stid);
+  });
 
   const player: PrivatePlayerData = {
     id: pRow.id,
@@ -254,7 +272,7 @@ function hydratePlayer(
     lastSkillId: 0,
     lastAttackAt: 0,
     equipment,
-    bag,
+    bag: consolidatedBag,
     skills: skillRows.length > 0 ? skillRows.map((s) => ({ templateId: s.templateId, point: s.point })) : [{ templateId: 0, point: 1 }],
     hotbar,
     task: taskRow

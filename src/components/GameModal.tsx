@@ -1,17 +1,22 @@
 import { useState } from 'react';
-import { Flame, Lock, X } from 'lucide-react';
-import type {
-  GameCatalog,
-  ItemInstance,
-  ItemOption,
-  LeaderboardEntry,
-  NpcDialogPayload,
-  PrivatePlayerData,
+import { Flame, Info, Lock, X } from 'lucide-react';
+import {
+  getSkillCooldownMs,
+  getSkillLevelData,
+  getSkillManaCost,
+  type EventsStatePayload,
+  type GameCatalog,
+  type ItemInstance,
+  type ItemOption,
+  type LeaderboardEntry,
+  type NpcDialogPayload,
+  type PrivatePlayerData,
 } from '../../shared/types.ts';
 import {
   GAME_QUESTS,
-  QUEST_CHAPTERS,
+  HIDDEN_MOTO_QUEST,
   getActiveQuestDef,
+  getHiddenMotoState,
   getQuestNpcMapName,
   getQuestNpcName,
   type QuestType,
@@ -26,7 +31,9 @@ import {
   type BagCategory,
 } from '../../shared/rarity.ts';
 import { getClassColor, getClassName, getEquipSlotLabel, getIconUrl, getNpcPortraitUrl } from '../game/assets.ts';
+import EventsModal from './EventsModal.tsx';
 import type { ActivePanel } from './Hud.tsx';
+import WorldMapView from './WorldMapView.tsx';
 
 interface NpcGuideEntry {
   npcId: number;
@@ -209,14 +216,20 @@ interface GameModalProps {
   npcDialog: NpcDialogPayload | null;
   activeStoreType: number | null;
   leaderboard: LeaderboardEntry[];
+  eventsState?: EventsStatePayload | null;
+  eventsNowMs?: number;
   onClose: () => void;
+  onOpenPanel?: (panel: ActivePanel) => void;
+  onClaimLogin?: () => void;
+  onClaimDaily?: (questId: string) => void;
+  onClaimBossQuest?: (cycleType: 'weekly' | 'monthly') => void;
   onUseItem: (uid: string) => void;
   onUnequip: (slot: string) => void;
   onSellItem: (uid: string) => void;
   onDropItem?: (uid: string) => void;
   onAddStat: (stat: 'str' | 'dex' | 'vit' | 'int', amount: number) => void;
   onAddSkillPoint: (skillTemplateId: number) => void;
-  onBindHotbar: (slot: number, skillTemplateId: number) => void;
+  onBindHotbar: (slot: number, skillTemplateId: number | null) => void;
   onNpcOption: (opt: NpcDialogPayload['options'][number]) => void;
   onBuyItem: (storeType: number, templateId: number, qty: number) => void;
   onSecretBuy?: (templateId: number, qty: number, rarity: number, upgrade: number) => void;
@@ -231,7 +244,13 @@ export default function GameModal({
   npcDialog,
   activeStoreType,
   leaderboard,
+  eventsState = null,
+  eventsNowMs = Date.now(),
   onClose,
+  onOpenPanel,
+  onClaimLogin,
+  onClaimDaily,
+  onClaimBossQuest,
   onUseItem,
   onUnequip,
   onSellItem,
@@ -246,6 +265,7 @@ export default function GameModal({
   onTravel,
 }: GameModalProps) {
   const [selectedBagItem, setSelectedBagItem] = useState<ItemInstance | null>(null);
+  const [selectedEquipSlot, setSelectedEquipSlot] = useState<string | null>(null);
   const [bagTab, setBagTab] = useState<BagCategory>('all');
   const [notebookTab, setNotebookTab] = useState<'rarity' | 'aura' | 'options'>('rarity');
   const [notebookSearch, setNotebookSearch] = useState('');
@@ -267,9 +287,34 @@ export default function GameModal({
   const [upgradeStoneUid, setUpgradeStoneUid] = useState<string>('');
   const [useInsurance, setUseInsurance] = useState<boolean>(true);
   const [npcFilter, setNpcFilter] = useState<'all' | 'school' | 'village'>('all');
-  const [questFilter, setQuestFilter] = useState<'all' | 'active' | 'done' | 'locked'>('all');
-  const [questChapter, setQuestChapter] = useState<'current' | 'all' | number>('current');
+  const [showTaskInfo, setShowTaskInfo] = useState(false);
   const [npcSearch, setNpcSearch] = useState('');
+
+  const getOptUnlockLevel = (oid: number) =>
+    oid === 27 || oid === 30
+      ? 4
+      : oid === 28 || oid === 31 || oid === 37
+        ? 8
+        : oid === 29 || oid === 32 || oid === 38
+          ? 12
+          : oid === 33 || oid === 34 || oid === 35 || oid === 36 || oid === 39
+            ? 14
+            : 0;
+
+  const getWeaponClassReq = (tplId: number) =>
+    tplId >= 94 && tplId <= 98
+      ? 1
+      : tplId >= 114 && tplId <= 118
+        ? 2
+        : tplId >= 99 && tplId <= 103
+          ? 3
+          : tplId >= 109 && tplId <= 113
+            ? 4
+            : tplId >= 104 && tplId <= 108
+              ? 5
+              : tplId >= 119 && tplId <= 123
+                ? 6
+                : 0;
 
   if (!panel) return null;
 
@@ -278,7 +323,8 @@ export default function GameModal({
     stats: 'Thông tin nhân vật',
     skills: 'Kỹ năng môn phái',
     tasks: 'Nhiệm vụ hiện tại',
-    worldmap: 'Bản đồ thế giới Ninja',
+    events: 'Sự kiện · Quà 7 ngày & Boss Hư Không',
+    worldmap: 'Bản đồ lớn Lục Địa Ninja',
     notebook: 'Sổ tay tra cứu — Độ hiếm & Chỉ số',
     leaderboard: 'Bảng xếp hạng cao thủ',
     npcguide: 'Thông tin NPC, Thầy Cô & Trường học',
@@ -295,7 +341,15 @@ export default function GameModal({
       onClick={onClose}
     >
       <div
-        className={`nso-panel rounded-xl w-full ${panel === 'secretshop' ? 'max-w-[780px]' : 'max-w-[680px]'} max-h-[92dvh] sm:max-h-[86vh] flex flex-col overflow-hidden`}
+        className={`nso-panel rounded-xl w-full ${
+          panel === 'worldmap'
+            ? 'max-w-[1080px]'
+            : panel === 'events'
+              ? 'max-w-[820px]'
+              : panel === 'secretshop'
+                ? 'max-w-[780px]'
+                : 'max-w-[680px]'
+        } max-h-[94dvh] sm:max-h-[92vh] flex flex-col overflow-hidden`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -319,26 +373,27 @@ export default function GameModal({
               <div className="md:col-span-2 space-y-2">
                 <div className="text-xs font-semibold text-[#e6cca5]">Đang trang bị</div>
                 <div className="grid grid-cols-2 gap-1.5">
-                  {[1, 0, 2, 4, 6, 8, 3, 5, 7, 9, 11, 10].map((slot) => {
+                  {[1, 0, 2, 4, 6, 8, 3, 5, 7, 9, 11, 10, 12].map((slot) => {
                     const inst = player.equipment[String(slot)];
                     const tpl = inst ? catalog.items[String(inst.templateId)] : null;
                     const rMeta = inst ? getRarityMeta(inst.rarity) : null;
                     const auraCls = inst ? getUpgradeAuraClass(inst.upgrade) : '';
+                    const isSelEquip = selectedEquipSlot === String(slot) && Boolean(inst);
                     return (
                       <button
                         key={slot}
                         type="button"
-                        onClick={() => inst && onUnequip(String(slot))}
-                        className={`nso-slot rounded-lg p-1.5 flex items-center gap-2 text-left hover:border-[#f4b942] min-h-[44px] ${auraCls ? `nso-aura-frame ${auraCls}` : ''}`}
+                        onClick={() => inst && setSelectedEquipSlot(String(slot))}
+                        className={`nso-slot rounded-lg p-1.5 flex items-center gap-2 text-left hover:border-[#f4b942] min-h-[44px] ${slot === 12 ? 'col-span-2' : ''} ${auraCls ? `nso-aura-frame ${auraCls}` : ''} ${isSelEquip ? 'ring-2 ring-[#fde047]/80' : ''}`}
                         style={
                           inst && rMeta
                             ? {
                                 backgroundColor: rMeta.bgHex,
-                                borderColor: rMeta.borderHex,
+                                borderColor: isSelEquip ? '#fde047' : rMeta.borderHex,
                               }
                             : undefined
                         }
-                        title={inst ? 'Nhấn để tháo trang bị' : getEquipSlotLabel(slot)}
+                        title={inst ? 'Nhấn để xem chi tiết trang bị' : getEquipSlotLabel(slot)}
                       >
                         {tpl ? (
                           <img src={getIconUrl(tpl.iconId)} alt={tpl.name} className="w-7 h-7 pixelated shrink-0" />
@@ -448,7 +503,7 @@ export default function GameModal({
                               >
                                 <img src={getIconUrl(tpl?.iconId)} alt={tpl?.name ?? ''} className="w-7 h-7 pixelated relative z-10" />
                                 {inst.quantity > 1 && (
-                                  <span className="absolute bottom-0.5 right-1 text-[9px] font-num font-bold text-white drop-shadow z-10">
+                                  <span className="absolute bottom-0.5 right-0.5 px-1 rounded bg-black/70 text-[9px] font-num font-bold text-[#fde68a] leading-tight z-10">
                                     {inst.quantity}
                                   </span>
                                 )}
@@ -520,6 +575,7 @@ export default function GameModal({
                           >
                             <span>
                               {tpl.name} {fresh.upgrade > 0 ? `+${fresh.upgrade}` : ''}
+                              {fresh.quantity > 1 ? ` ×${fresh.quantity}` : ''}
                             </span>
                             {rMeta && (
                               <span
@@ -536,7 +592,10 @@ export default function GameModal({
                             )}
                           </div>
                           <div className="text-[11px] text-[#d6ba92]">
-                            Cấp {tpl.level} · {tpl.description || getEquipSlotLabel(tpl.type)}
+                            Cấp {tpl.level}
+                            {!isEquip && ` · ${fresh.quantity}/99`}
+                            {' · '}
+                            {tpl.description || getEquipSlotLabel(tpl.type)}
                           </div>
                           {tpl.type === 1 && (() => {
                             const reqCls =
@@ -623,6 +682,135 @@ export default function GameModal({
                           })}
                         </div>
                       )}
+                    </div>
+                  );
+                })()}
+                {selectedEquipSlot !== null && (() => {
+                  const eqInst = player.equipment[selectedEquipSlot];
+                  const eqTpl = eqInst ? catalog.items[String(eqInst.templateId)] : null;
+                  if (!eqInst || !eqTpl) return null;
+                  const rMeta = getRarityMeta(eqInst.rarity);
+                  const auraCls = getUpgradeAuraClass(eqInst.upgrade);
+                  const rarityMult = rMeta ? rMeta.statMult : 1;
+                  const reqCls = eqTpl.type === 1 ? getWeaponClassReq(eqTpl.id) : 0;
+                  const reqOk = reqCls === 0 || player.classId === reqCls;
+                  return (
+                    <div
+                      className="fixed inset-0 z-40 bg-black/65 flex items-center justify-center p-3"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setSelectedEquipSlot(null);
+                      }}
+                    >
+                      <div
+                        className="nso-panel rounded-xl w-full max-w-[420px] p-4 space-y-3 border"
+                        style={{
+                          borderColor: rMeta.tier > 0 ? rMeta.borderHex : '#7c5630',
+                        }}
+                        onClick={(e) => e.stopPropagation()}
+                      >
+                        <div className="flex items-start justify-between gap-2 border-b border-[#7c5630]/70 pb-2.5">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div
+                              className={`w-12 h-12 rounded-lg border flex items-center justify-center shrink-0 ${
+                                auraCls ? `nso-aura-frame ${auraCls}` : ''
+                              }`}
+                              style={{ backgroundColor: '#17100b', borderColor: rMeta.borderHex }}
+                            >
+                              <img src={getIconUrl(eqTpl.iconId)} alt={eqTpl.name} className="w-9 h-9 pixelated relative z-10" />
+                            </div>
+                            <div className="min-w-0 space-y-0.5">
+                              <div
+                                className="text-sm font-bold flex flex-wrap items-center gap-1.5"
+                                style={{ color: rMeta.tier > 0 ? rMeta.textHex : '#ffd97d' }}
+                              >
+                                <span className="truncate">
+                                  {eqTpl.name}
+                                  {eqInst.upgrade > 0 ? ` +${eqInst.upgrade}` : ''}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-[#cbb08c] font-num">
+                                {getEquipSlotLabel(Number(selectedEquipSlot))} · Cấp {eqTpl.level}
+                                {rMeta.tier > 0 ? ` · ${rMeta.label}` : ''}
+                                {rMeta.statMult > 1 ? ` ×${rMeta.statMult.toFixed(2)}` : ''}
+                              </div>
+                              {reqCls > 0 && (
+                                <div className={`text-[10px] font-bold ${reqOk ? 'text-[#4ade80]' : 'text-[#f87171]'}`}>
+                                  Môn phái: {getClassName(reqCls)}
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedEquipSlot(null)}
+                            className="p-1 rounded hover:bg-[#52392b] text-[#f1dec0] shrink-0"
+                            aria-label="Đóng"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        </div>
+
+                        {eqTpl.description && (
+                          <p className="text-[11px] text-[#d6ba92] leading-snug">{eqTpl.description}</p>
+                        )}
+
+                        {eqInst.options && eqInst.options.length > 0 ? (
+                          <div className="nso-slot rounded-lg p-2.5 grid grid-cols-1 sm:grid-cols-2 gap-x-3 gap-y-1">
+                            {eqInst.options.map((opt, oi) => {
+                              const optMeta = catalog.itemOptions[String(opt.id)];
+                              const reqUp = getOptUnlockLevel(opt.id);
+                              const unlocked = eqInst.upgrade >= reqUp;
+                              const val =
+                                reqUp === 0
+                                  ? Math.round(opt.param * (1 + eqInst.upgrade * 0.14) * rarityMult)
+                                  : Math.round(opt.param * rarityMult);
+                              const label = optMeta
+                                ? optMeta.name.replace('#', String(val))
+                                : `Chỉ số #${opt.id}: +${val}`;
+                              return (
+                                <div
+                                  key={`${opt.id}_${oi}`}
+                                  className={`text-[11px] font-num ${
+                                    unlocked
+                                      ? reqUp > 0
+                                        ? 'text-[#4ade80]'
+                                        : 'text-[#f1dec0]'
+                                      : 'text-[#8c7355]'
+                                  }`}
+                                >
+                                  {label}
+                                  {!unlocked && ` (+${reqUp})`}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <div className="nso-slot rounded-lg p-2.5 text-[11px] text-[#a68c6b]">
+                            Không có dòng chỉ số cộng thêm.
+                          </div>
+                        )}
+
+                        <div className="flex items-center justify-end gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onUnequip(selectedEquipSlot);
+                              setSelectedEquipSlot(null);
+                            }}
+                            className="nso-btn px-4 py-1.5 rounded-lg text-xs font-bold"
+                          >
+                            Tháo
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setSelectedEquipSlot(null)}
+                            className="nso-btn-secondary px-4 py-1.5 rounded-lg text-xs font-semibold"
+                          >
+                            Đóng
+                          </button>
+                        </div>
+                      </div>
                     </div>
                   );
                 })()}
@@ -739,360 +927,394 @@ export default function GameModal({
               )}
 
               <div className="space-y-2">
-                {player.skills.map((sk) => {
-                  const tpl = catalog.skills[String(sk.templateId)];
-                  if (!tpl) return null;
-                  return (
-                    <div key={sk.templateId} className="nso-slot rounded-lg p-3 flex items-center gap-3">
-                      <img src={getIconUrl(tpl.iconId)} alt={tpl.name} className="w-10 h-10 pixelated shrink-0" />
-                      <div className="flex-1 min-w-0">
-                        <div className="flex items-center gap-2">
-                          <span className="text-xs font-bold text-[#ffd97d]">{tpl.name}</span>
-                          <span className="text-[10px] font-num text-[#7dd3fc]">
-                            Lv.{sk.point}/{tpl.maxPoint || 1}
-                          </span>
-                        </div>
-                        <p className="text-[11px] text-[#cbb08c] line-clamp-2">{tpl.description || 'Chiêu thức Ninja'}</p>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0">
-                        {tpl.type !== 0 && sk.point > 0 && (
-                          <div className="flex items-center gap-0.5">
-                            {[0, 1, 2, 3, 4].map((slot) => (
-                              <button
-                                key={slot}
-                                type="button"
-                                onClick={() => onBindHotbar(slot, sk.templateId)}
-                                className={`w-6 h-6 text-[10px] font-num rounded border ${
-                                  player.hotbar[slot] === sk.templateId
-                                    ? 'bg-[#b8732a] border-[#f4c87a] text-white'
-                                    : 'bg-[#1a120c] border-[#6e4c2d] text-[#c7ae8b]'
-                                }`}
-                                title={`Gán vào phím ${slot + 1}`}
-                              >
-                                {slot + 1}
-                              </button>
-                            ))}
-                          </div>
-                        )}
-                        <button
-                          type="button"
-                          disabled={player.skillPoints <= 0 || sk.point >= Math.max(1, tpl.maxPoint)}
-                          onClick={() => onAddSkillPoint(sk.templateId)}
-                          className="nso-btn w-8 h-8 rounded font-bold text-sm"
+                {(() => {
+                  const classSkillIds =
+                    player.classId > 0 ? catalog.classes[String(player.classId)]?.skillTemplateIds ?? [] : [];
+                  const skillRows =
+                    classSkillIds.length > 0
+                      ? classSkillIds.map((id) => {
+                          const found = player.skills.find((s) => s.templateId === id);
+                          return found ?? { templateId: id, point: 0 };
+                        })
+                      : player.skills;
+                  return skillRows
+                    .slice()
+                    .sort((a, b) => {
+                      const la = getSkillLevelData(catalog.skills[String(a.templateId)], 1)?.level ?? 1;
+                      const lb = getSkillLevelData(catalog.skills[String(b.templateId)], 1)?.level ?? 1;
+                      return la - lb || a.templateId - b.templateId;
+                    })
+                    .map((sk) => {
+                      const tpl = catalog.skills[String(sk.templateId)];
+                      if (!tpl) return null;
+                      const reqLv = getSkillLevelData(tpl, 1)?.level ?? 1;
+                      const curLvData = getSkillLevelData(tpl, Math.max(1, sk.point));
+                      const cdMs = getSkillCooldownMs(tpl, Math.max(1, sk.point));
+                      const mana = getSkillManaCost(sk.templateId, tpl, Math.max(1, sk.point));
+                      const isLockedByLevel = sk.point <= 0 && player.level < reqLv;
+                      const canUpgrade =
+                        tpl.maxPoint > 0 &&
+                        player.skillPoints > 0 &&
+                        sk.point < Math.max(1, tpl.maxPoint) &&
+                        !isLockedByLevel;
+                      const isPassive = tpl.type === 0;
+                      const canBind = !isPassive && sk.point > 0 && tpl.id !== 0;
+
+                      return (
+                        <div
+                          key={sk.templateId}
+                          className={`nso-slot rounded-lg p-3 flex items-center gap-3 ${isLockedByLevel ? 'opacity-70' : ''}`}
                         >
-                          +
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
+                          <img src={getIconUrl(tpl.iconId)} alt={tpl.name} className="w-10 h-10 pixelated shrink-0" />
+                          <div className="flex-1 min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-xs font-bold text-[#ffd97d]">{tpl.name}</span>
+                              <span className="text-[10px] font-num text-[#7dd3fc]">
+                                {tpl.maxPoint > 0 ? `Lv.${sk.point}/${tpl.maxPoint}` : 'Cơ bản'}
+                              </span>
+                              <span
+                                className={`text-[9px] px-1.5 py-0.5 rounded border ${
+                                  isPassive
+                                    ? 'bg-[#1e293b] border-[#475569] text-[#cbd5e1]'
+                                    : tpl.type === 2 || tpl.type === 4
+                                      ? 'bg-[#14532d]/70 border-[#4ade80]/40 text-[#86efac]'
+                                      : 'bg-[#451a03]/80 border-[#f59e0b]/40 text-[#fde68a]'
+                                }`}
+                              >
+                                {isPassive ? 'Bị động' : tpl.type === 2 || tpl.type === 4 ? 'Hỗ trợ' : 'Chủ động'}
+                              </span>
+                              {isLockedByLevel && (
+                                <span className="text-[9px] font-num px-1.5 py-0.5 rounded bg-[#450a0a] border border-[#ef4444]/40 text-[#fca5a5]">
+                                  Yêu cầu Lv.{reqLv}
+                                </span>
+                              )}
+                            </div>
+                            <p className="text-[11px] text-[#cbb08c] line-clamp-2 mt-0.5">
+                              {tpl.description || 'Chiêu thức Ninja'}
+                            </p>
+                            {!isPassive && curLvData && (
+                              <div className="flex flex-wrap items-center gap-2 mt-1 text-[10px] font-num text-[#9f8262]">
+                                <span>MP: {mana}</span>
+                                <span>Hồi: {(cdMs / 1000).toFixed(cdMs >= 5000 ? 0 : 1)}s</span>
+                                {tpl.type !== 2 && <span>Mục tiêu: {Math.max(1, curLvData.maxFight)}</span>}
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {canBind && (
+                              <div className="flex items-center gap-0.5" title="Chọn ô [1-5] để gán hoặc nhấn lại để gỡ">
+                                {[0, 1, 2, 3, 4].map((slot) => {
+                                  const boundHere = player.hotbar[slot] === sk.templateId;
+                                  return (
+                                    <button
+                                      key={slot}
+                                      type="button"
+                                      onClick={() => onBindHotbar(slot, boundHere ? null : sk.templateId)}
+                                      className={`w-6 h-6 text-[10px] font-num rounded border transition-colors ${
+                                        boundHere
+                                          ? 'bg-[#b8732a] border-[#f4c87a] text-white'
+                                          : 'bg-[#1a120c] border-[#6e4c2d] text-[#c7ae8b] hover:border-[#f4b942]'
+                                      }`}
+                                      title={boundHere ? `Bấm để gỡ khỏi ô ${slot + 1}` : `Gán vào ô ${slot + 1}`}
+                                    >
+                                      {slot + 1}
+                                    </button>
+                                  );
+                                })}
+                              </div>
+                            )}
+                            {tpl.maxPoint > 0 && (
+                              <button
+                                type="button"
+                                disabled={!canUpgrade}
+                                onClick={() => onAddSkillPoint(sk.templateId)}
+                                className="nso-btn w-8 h-8 rounded font-bold text-sm"
+                                title={
+                                  isLockedByLevel
+                                    ? `Cần đạt cấp ${reqLv} mới học được chiêu này`
+                                    : sk.point >= Math.max(1, tpl.maxPoint)
+                                      ? 'Đã đạt cấp tối đa'
+                                      : 'Cộng 1 điểm kỹ năng'
+                                }
+                              >
+                                +
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    });
+                })()}
               </div>
             </div>
           )}
 
           {panel === 'tasks' && (() => {
-            const activeQuest = getActiveQuestDef(player.task.taskId);
-            const patrolPreview =
-              player.task.taskId >= GAME_QUESTS.length
-                ? activeQuest
-                : getActiveQuestDef(GAME_QUESTS.length);
-            const fullQuestList = [...GAME_QUESTS, patrolPreview];
-            const completedMainCount = GAME_QUESTS.filter((q) =>
-              player.task.completedIds.includes(q.id),
+            const q = getActiveQuestDef(player.task.taskId);
+            const completedMainCount = GAME_QUESTS.filter((item) =>
+              player.task.completedIds.includes(item.id),
             ).length;
             const totalPct = Math.round((completedMainCount / GAME_QUESTS.length) * 100);
-            const questTypeLabel = (qt?: QuestType): { text: string; cls: string } => {
+            const questTypeLabel = (qt?: QuestType): string => {
               switch (qt) {
                 case 'talk_npc':
-                  return { text: 'Gặp NPC', cls: 'bg-[#1e3a5f] text-[#7dd3fc] border-[#38bdf8]/40' };
+                  return 'Gặp NPC';
                 case 'level':
-                  return { text: 'Cấp độ', cls: 'bg-[#3b2f0e] text-[#fde047] border-[#facc15]/40' };
+                  return 'Cấp độ';
                 case 'enroll':
-                  return { text: 'Nhập học', cls: 'bg-[#4c1d95] text-[#e9d5ff] border-[#c084fc]/40' };
+                  return 'Nhập học';
                 case 'visit_map':
-                  return { text: 'Thám hiểm', cls: 'bg-[#134e4a] text-[#5eead4] border-[#2dd4bf]/40' };
+                  return 'Thám hiểm';
                 case 'upgrade':
-                  return { text: 'Lò rèn', cls: 'bg-[#451a03] text-[#fdba74] border-[#fb923c]/40' };
+                  return 'Lò rèn';
                 case 'use_consumable':
-                  return { text: 'Hồi sức', cls: 'bg-[#14532d] text-[#86efac] border-[#4ade80]/40' };
+                  return 'Hồi sức';
                 default:
-                  return { text: 'Săn quái', cls: 'bg-[#450a0a] text-[#fca5a5] border-[#f87171]/40' };
+                  return 'Săn quái';
               }
             };
 
-            const effectiveChapter =
-              questChapter === 'current' ? activeQuest.chapter : questChapter;
+            const activeStep = player.task.step;
+            const count = Math.min(player.task.count, q.requiredCount);
+            const pct = Math.max(0, Math.min(100, Math.round((count / Math.max(1, q.requiredCount)) * 100)));
+            const npcName = getQuestNpcName(q.npcId);
+            const npcMapName = getQuestNpcMapName(q.npcMapId);
+            const statusText =
+              activeStep === 0
+                ? 'Chưa nhận'
+                : activeStep === 2
+                  ? `Về trả · ${npcName}`
+                  : `${count}/${q.requiredCount}`;
+            const statusCls =
+              activeStep === 0
+                ? 'text-[#7dd3fc]'
+                : activeStep === 2
+                  ? 'text-[#4ade80]'
+                  : 'text-[#fde047]';
 
-            const filteredQuests = fullQuestList.filter((q) => {
-              if (effectiveChapter !== 'all' && q.chapter !== effectiveChapter) {
-                if (!(q.repeatable && activeQuest.repeatable && effectiveChapter === 10)) {
-                  return false;
-                }
-              }
-              const done = player.task.completedIds.includes(q.id);
-              const active = player.task.taskId === q.id;
-              if (questFilter === 'active') return active;
-              if (questFilter === 'done') return done;
-              if (questFilter === 'locked') return !done && !active;
-              return true;
-            });
+            const hm = getHiddenMotoState(player.task.completedIds);
+            const hmPct = Math.round((hm.progress / Math.max(1, hm.target)) * 100);
 
             return (
               <div className="space-y-3">
-                {/* Summary header */}
-                <div className="nso-slot rounded-lg px-3 py-2.5 space-y-2">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="text-xs text-[#f5ead6]">
-                      Tiến độ cốt truyện:{' '}
-                      <span className="font-bold font-num text-[#4ade80]">
-                        {completedMainCount}/{GAME_QUESTS.length}
-                      </span>{' '}
-                      <span className="text-[11px] text-[#cbb08c] font-num">({totalPct}%)</span>
+                {/* Single Active Tab & Progress Bar */}
+                <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#7c5630]/60 pb-2">
+                  <div className="px-3 py-1 rounded-lg bg-[#8f5520] border border-[#f4c87a] text-xs font-bold text-white whitespace-nowrap">
+                    Đang làm
+                  </div>
+                  <div className="flex items-center gap-2.5 text-xs text-[#e6cca5] font-num">
+                    {hm.stage === 'completed' && (
+                      <span className="text-[11px] font-semibold text-[#fde047]">🏍️ Xe Moto: Đã mở</span>
+                    )}
+                    <span>Cốt truyện: <strong className="text-[#4ade80]">{completedMainCount}/{GAME_QUESTS.length}</strong> ({totalPct}%)</span>
+                  </div>
+                </div>
+
+                {/* Focused Active Quest Card */}
+                <div className="nso-slot nso-slot-active rounded-xl p-3.5 space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        <span className="text-xs font-num font-bold text-[#cbb08c] shrink-0">
+                          {q.repeatable ? '∞' : `#${q.id + 1}`}
+                        </span>
+                        <span className="text-sm font-bold text-[#ffd97d] truncate">{q.name}</span>
+                        <button
+                          type="button"
+                          onClick={() => setShowTaskInfo(true)}
+                          className="p-0.5 rounded-full text-[#cbb08c] hover:text-[#fde047] hover:bg-white/10 transition-colors shrink-0"
+                          title="Xem mô tả & địa điểm chi tiết"
+                          aria-label="Thông tin nhiệm vụ"
+                        >
+                          <Info className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                      <div className="text-[11px] text-[#cbb08c]">
+                        {questTypeLabel(q.questType)} · {q.locationHint}
+                      </div>
                     </div>
-                    <div className="text-[11px] text-[#ffd97d]">
-                      Đang làm:{' '}
-                      <span className="font-bold">
-                        {activeQuest.repeatable ? '∞' : `#${activeQuest.id + 1}`} · {activeQuest.name}
+                    <span className={`text-xs font-bold font-num whitespace-nowrap shrink-0 ${statusCls}`}>
+                      {statusText}
+                    </span>
+                  </div>
+
+                  {/* Objective & Progress */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2 text-xs">
+                      <span className="text-[#f5ead6] font-medium">{q.targetLabel}</span>
+                      <span className="font-num font-bold text-[#fde047] shrink-0">
+                        {count}/{q.requiredCount}
                       </span>
                     </div>
+                    <div className="h-2 rounded-full bg-[#140e09] border border-[#5a3f28] overflow-hidden">
+                      <div
+                        className={`h-full transition-all duration-200 ${activeStep === 2 ? 'bg-[#22c55e]' : 'bg-gradient-to-r from-[#d97706] to-[#facc15]'}`}
+                        style={{ width: `${pct}%` }}
+                      />
+                    </div>
                   </div>
-                  <div className="h-1.5 rounded bg-[#18100b] border border-[#5a3f28] overflow-hidden">
-                    <div
-                      className="h-full bg-gradient-to-r from-[#22c55e] to-[#facc15] transition-all duration-300"
-                      style={{ width: `${totalPct}%` }}
-                    />
-                  </div>
-                </div>
 
-                {/* Chapter selector */}
-                <div className="space-y-1.5">
-                  <div className="flex flex-wrap items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => setQuestChapter('current')}
-                      className={`px-2 py-1 rounded text-[10px] font-bold border transition-colors ${
-                        questChapter === 'current'
-                          ? 'bg-[#b8732a] border-[#f4c87a] text-white'
-                          : 'bg-[#1a120c] border-[#6e4c2d] text-[#d4b891] hover:border-[#f4b942]'
-                      }`}
-                    >
-                      Hồi hiện tại (Hồi {activeQuest.chapter})
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setQuestChapter('all')}
-                      className={`px-2 py-1 rounded text-[10px] font-bold border transition-colors ${
-                        questChapter === 'all'
-                          ? 'bg-[#b8732a] border-[#f4c87a] text-white'
-                          : 'bg-[#1a120c] border-[#6e4c2d] text-[#d4b891] hover:border-[#f4b942]'
-                      }`}
-                    >
-                      Tất cả 100 NV
-                    </button>
-                    {Object.entries(QUEST_CHAPTERS).map(([chKey, meta]) => {
-                      const chNum = Number(chKey);
-                      const selected = questChapter === chNum;
-                      return (
+                  {/* Compact Key Info Strip */}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 pt-2 border-t border-white/10 text-[11px]">
+                    <div className="text-[#93c5fd]">
+                      NPC: <strong className="text-[#e0f2fe]">{npcName}</strong> · {npcMapName}
+                    </div>
+                    <div className="font-num text-[#fde047] sm:text-right">
+                      Thưởng: {q.rewardYen.toLocaleString('vi-VN')} Yên · {q.rewardExp.toLocaleString('vi-VN')} EXP
+                    </div>
+                    {q.npcAssist && (
+                      <div className="sm:col-span-2 text-[#86efac]">
+                        Quà NPC: <strong>{q.npcAssist.label}</strong>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Concise Action Buttons */}
+                  <div className="pt-1 flex flex-wrap items-center justify-end gap-2">
+                    {activeStep !== 1 ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onTravel(q.npcMapId);
+                          onClose();
+                        }}
+                        className="nso-btn px-3.5 py-1.5 rounded-lg text-xs font-bold"
+                      >
+                        {activeStep === 2 ? `Về trả (${npcName})` : `Gặp ${npcName}`}
+                      </button>
+                    ) : q.questType === 'enroll' ? (
+                      [
+                        { id: 1, label: 'Trường Hirosaki' },
+                        { id: 72, label: 'Trường Ookaza' },
+                        { id: 27, label: 'Trường Haruna' },
+                      ].map((sch) => (
                         <button
-                          key={chNum}
+                          key={sch.id}
                           type="button"
-                          onClick={() => setQuestChapter(chNum)}
-                          title={`${meta.title} (${meta.lvRange})`}
-                          className={`px-2 py-1 rounded text-[10px] font-semibold font-num border transition-colors ${
-                            selected
-                              ? 'bg-[#b8732a] border-[#f4c87a] text-white'
-                              : 'bg-[#1a120c] border-[#6e4c2d] text-[#d4b891] hover:border-[#f4b942]'
-                          }`}
+                          onClick={() => {
+                            onTravel(sch.id);
+                            onClose();
+                          }}
+                          className="nso-btn px-3 py-1.5 rounded-lg text-xs font-bold"
                         >
-                          Hồi {chNum}
+                          {sch.label}
                         </button>
-                      );
-                    })}
-                  </div>
-                  {effectiveChapter !== 'all' && QUEST_CHAPTERS[effectiveChapter] && (
-                    <div className="text-[11px] text-[#e6cca5] bg-[#1b120c]/70 border border-[#6e4c2d]/60 rounded px-2.5 py-1 flex items-center justify-between gap-2">
-                      <span className="font-semibold text-[#ffd97d]">{QUEST_CHAPTERS[effectiveChapter].title}</span>
-                      <span className="font-num text-[10px] text-[#93c5fd]">{QUEST_CHAPTERS[effectiveChapter].lvRange}</span>
-                    </div>
-                  )}
-                </div>
-
-                {/* Status Filter tabs */}
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {([
-                    { id: 'all', label: `Hiển thị (${filteredQuests.length})` },
-                    { id: 'active', label: 'Đang làm' },
-                    { id: 'done', label: `Đã xong (${completedMainCount})` },
-                    { id: 'locked', label: 'Chưa mở' },
-                  ] as const).map((tab) => (
-                    <button
-                      key={tab.id}
-                      type="button"
-                      onClick={() => setQuestFilter(tab.id)}
-                      className={`px-2.5 py-1 rounded-lg text-[11px] font-semibold border transition-colors ${
-                        questFilter === tab.id
-                          ? 'bg-[#8f5520] border-[#f4c87a] text-white'
-                          : 'bg-[#1a120c] border-[#6e4c2d] text-[#d4b891] hover:border-[#f4b942]'
-                      }`}
-                    >
-                      {tab.label}
-                    </button>
-                  ))}
-                </div>
-
-                {/* Quest list */}
-                <div className="space-y-2.5">
-                  {filteredQuests.length === 0 ? (
-                    <div className="nso-slot rounded-lg p-4 text-center text-xs text-[#cbb08c]">
-                      Không có nhiệm vụ nào trong mục này. Thử chuyển sang "Tất cả 100 NV" hoặc Hồi khác.
-                    </div>
-                  ) : (
-                    filteredQuests.map((q) => {
-                      const done = player.task.completedIds.includes(q.id);
-                      const active = player.task.taskId === q.id;
-                      const activeStep = active ? player.task.step : 0;
-                      const count = active
-                        ? Math.min(player.task.count, q.requiredCount)
-                        : done
-                          ? q.requiredCount
-                          : 0;
-                      const pct = Math.max(0, Math.min(100, (count / Math.max(1, q.requiredCount)) * 100));
-                      const badge = questTypeLabel(q.questType);
-                      const npcName = getQuestNpcName(q.npcId);
-                      const npcMapName = getQuestNpcMapName(q.npcMapId);
-                      return (
-                        <div
-                          key={q.id}
-                          className={`nso-slot rounded-lg p-3 space-y-1.5 ${
-                            active ? 'nso-slot-active' : done ? 'opacity-75' : ''
-                          }`}
+                      ))
+                    ) : (
+                      q.travelMapId !== undefined && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onTravel(q.travelMapId!);
+                            onClose();
+                          }}
+                          className="nso-btn px-3.5 py-1.5 rounded-lg text-xs font-bold"
                         >
-                          <div className="flex items-start justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                              <span className="text-[10px] font-num font-bold text-[#cbb08c]">
-                                {q.repeatable ? '∞' : `#${q.id + 1}`}
-                              </span>
-                              <span className={`px-1.5 py-0.5 rounded text-[9px] font-bold border ${badge.cls}`}>
-                                {badge.text}
-                              </span>
-                              <span className="text-xs font-bold text-[#ffd97d]">{q.name}</span>
-                            </div>
-                            <span
-                              className={`text-[10px] font-semibold whitespace-nowrap ${
-                                done
-                                  ? 'text-[#4ade80]'
-                                  : active
-                                    ? activeStep === 0
-                                      ? 'text-[#7dd3fc]'
-                                      : activeStep === 2
-                                        ? 'text-[#4ade80]'
-                                        : 'text-[#fde047]'
-                                    : 'text-[#9e876a]'
-                              }`}
-                            >
-                              {done
-                                ? 'Hoàn thành'
-                                : active
-                                  ? activeStep === 0
-                                    ? 'Chưa nhận NV'
-                                    : activeStep === 2
-                                      ? `Xong! Về gặp ${npcName}`
-                                      : `Đang làm (${count}/${q.requiredCount})`
-                                  : q.repeatable
-                                    ? 'Lặp lại sau NV chính'
-                                    : 'Chưa mở'}
-                            </span>
-                          </div>
-                          {q.storyText && (
-                            <p className="text-[11px] italic text-[#d8be98]">{q.storyText}</p>
-                          )}
-                          <p className="text-[11px] text-[#f5ead6]">
-                            Mục tiêu: {q.targetLabel} ({q.requiredCount})
-                          </p>
-                          <div className="text-[10px] text-[#93c5fd] bg-[#102033]/75 border border-[#38bdf8]/35 rounded px-2 py-1 flex flex-wrap items-center justify-between gap-1">
-                            <span>
-                              👤 NPC giao & trả: <strong className="text-[#e0f2fe]">{npcName}</strong>
-                            </span>
-                            <span className="text-[#bae6fd]">{npcMapName}</span>
-                          </div>
-                          {q.npcAssist && (
-                            <div className="text-[10px] text-[#86efac] bg-[#0f291e]/80 border border-[#22c55e]/40 rounded px-2 py-1">
-                              🎁 Quà từ {npcName} khi trả NV: <span className="font-semibold">{q.npcAssist.label}</span>
-                            </div>
-                          )}
-                          <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#cbb08c]">
-                            <span>Địa điểm: {q.locationHint}</span>
-                            <span className="font-num text-[#fde047]">
-                              Thưởng: {q.rewardYen.toLocaleString('vi-VN')} Yên · {q.rewardExp.toLocaleString('vi-VN')} EXP
-                            </span>
-                          </div>
-                          {(active || done) && (
-                            <div className="h-1.5 rounded bg-[#18100b] border border-[#5a3f28] overflow-hidden mt-1">
-                              <div
-                                className={`h-full transition-all duration-200 ${done || activeStep === 2 ? 'bg-[#22c55e]' : 'bg-[#f4b942]'}`}
-                                style={{ width: `${pct}%` }}
-                              />
-                            </div>
-                          )}
-                          <div className="pt-1 flex flex-wrap items-center justify-end gap-1.5">
-                            {(!active || activeStep !== 1) && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  onTravel(q.npcMapId);
-                                  onClose();
-                                }}
-                                className={`${
-                                  active ? 'nso-btn' : 'nso-btn-secondary'
-                                } px-3 py-1 rounded text-[10px] font-bold`}
-                              >
-                                {activeStep === 2 ? `Về gặp ${npcName} nhận quà` : `Gặp ${npcName} (${npcMapName})`}
-                              </button>
-                            )}
-                            {(!active || activeStep === 1) && (
-                              q.questType === 'enroll' ? (
-                                [
-                                  { id: 1, label: 'Trường Hirosaki (Kiếm/Tiêu)' },
-                                  { id: 72, label: 'Trường Ookaza (Kunai/Cung)' },
-                                  { id: 27, label: 'Trường Haruna (Đao/Quạt)' },
-                                ].map((sch) => (
-                                  <button
-                                    key={sch.id}
-                                    type="button"
-                                    onClick={() => {
-                                      onTravel(sch.id);
-                                      onClose();
-                                    }}
-                                    className={`${
-                                      active ? 'nso-btn' : 'nso-btn-secondary'
-                                    } px-2.5 py-1 rounded text-[10px] font-bold`}
-                                  >
-                                    {sch.label}
-                                  </button>
-                                ))
-                              ) : (
-                                q.travelMapId !== undefined && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      onTravel(q.travelMapId!);
-                                      onClose();
-                                    }}
-                                    className={`${
-                                      active ? 'nso-btn' : 'nso-btn-secondary'
-                                    } px-3 py-1 rounded text-[10px] font-bold`}
-                                  >
-                                    {q.questType === 'talk_npc' ? `Gặp ${npcName}` : 'Tới nơi làm NV'}
-                                  </button>
-                                )
-                              )
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })
-                  )}
+                          {q.questType === 'talk_npc' ? `Gặp ${npcName}` : 'Đến làm NV'}
+                        </button>
+                      )
+                    )}
+                  </div>
                 </div>
+
+                {/* Unlocked Hidden Moto Quest Card (only visible once discovered!) */}
+                {(hm.stage === 'active' || hm.stage === 'ready') && (
+                  <div className="nso-slot rounded-xl p-3.5 space-y-2.5 border border-[#c084fc]/70 bg-[#261436]/65">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="text-sm font-bold text-[#e879f9] truncate">
+                          Nhiệm vụ ẩn · {HIDDEN_MOTO_QUEST.name}
+                        </div>
+                        <div className="text-[11px] text-[#d8b4fe]">
+                          {HIDDEN_MOTO_QUEST.locationHint}
+                        </div>
+                      </div>
+                      <span className={`text-xs font-bold font-num whitespace-nowrap shrink-0 ${hm.stage === 'ready' ? 'text-[#4ade80]' : 'text-[#fde047]'}`}>
+                        {hm.stage === 'ready' ? 'Về trả · Kenshinto' : `${hm.progress}/${hm.target}`}
+                      </span>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="text-[#f5ead6] font-medium">{HIDDEN_MOTO_QUEST.targetLabel}</span>
+                        <span className="font-num font-bold text-[#fde047] shrink-0">
+                          {hm.progress}/{hm.target}
+                        </span>
+                      </div>
+                      <div className="h-2 rounded-full bg-[#140e09] border border-[#581c87] overflow-hidden">
+                        <div
+                          className={`h-full transition-all duration-200 ${hm.stage === 'ready' ? 'bg-[#22c55e]' : 'bg-gradient-to-r from-[#a855f7] to-[#facc15]'}`}
+                          style={{ width: `${hmPct}%` }}
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-white/10 text-[11px]">
+                      <span className="text-[#fde047] font-semibold">
+                        Thưởng: {HIDDEN_MOTO_QUEST.rewardItemName} + {HIDDEN_MOTO_QUEST.rewardYen.toLocaleString('vi-VN')} Yên
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onTravel(hm.stage === 'ready' ? HIDDEN_MOTO_QUEST.npcMapId : 7);
+                          onClose();
+                        }}
+                        className="nso-btn px-3 py-1.5 rounded-lg text-xs font-bold"
+                      >
+                        {hm.stage === 'ready' ? 'Gặp Kenshinto (Làng Kojin)' : 'Tới Rừng Mishima (Lv.16+)'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Quest Info Dialog */}
+                {showTaskInfo && (
+                  <div
+                    className="fixed inset-0 z-40 bg-black/65 flex items-center justify-center p-3"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      setShowTaskInfo(false);
+                    }}
+                  >
+                    <div
+                      className="nso-panel rounded-xl w-full max-w-[420px] p-4 space-y-3 border border-[#f4c87a]/70"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      <div className="flex items-center justify-between border-b border-[#7c5630]/70 pb-2">
+                        <span className="text-sm font-bold text-[#ffd97d]">
+                          {q.repeatable ? '∞' : `#${q.id + 1}`} · {q.name}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowTaskInfo(false)}
+                          className="p-1 rounded hover:bg-[#52392b] text-[#f1dec0]"
+                          aria-label="Đóng"
+                        >
+                          <X className="w-4 h-4" />
+                        </button>
+                      </div>
+                      <div className="space-y-2 text-xs text-[#e6cca5] leading-relaxed">
+                        {q.storyText && <p className="italic text-[#f5ead6]">{q.storyText}</p>}
+                        <div className="nso-slot rounded-lg p-2.5 space-y-1 text-[11px]">
+                          <div>Mục tiêu: <strong className="text-[#fde047]">{q.targetLabel} ({q.requiredCount})</strong></div>
+                          <div>Địa điểm: <strong>{q.locationHint}</strong></div>
+                          <div>NPC giao & trả: <strong className="text-[#93c5fd]">{npcName} ({npcMapName})</strong></div>
+                          <div>Thưởng: <strong className="text-[#fde047]">{q.rewardYen.toLocaleString('vi-VN')} Yên · {q.rewardExp.toLocaleString('vi-VN')} EXP</strong></div>
+                          {q.npcAssist && <div>Quà kèm: <strong className="text-[#86efac]">{q.npcAssist.label}</strong></div>}
+                        </div>
+                      </div>
+                      <div className="flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setShowTaskInfo(false)}
+                          className="nso-btn px-4 py-1.5 rounded-lg text-xs font-bold"
+                        >
+                          Đóng
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
             );
           })()}
@@ -1109,13 +1331,15 @@ export default function GameModal({
                     type="button"
                     onClick={() => onNpcOption(opt)}
                     className={
-                      opt.action === 'quest_complete'
+                      opt.action === 'quest_complete' || opt.action === 'hidden_complete'
                         ? 'sm:col-span-2 bg-gradient-to-r from-[#15803d] via-[#b45309] to-[#d97706] hover:brightness-110 border border-[#fde047] text-white py-2.5 px-4 rounded-lg text-xs font-bold shadow-md text-left'
-                        : opt.action === 'quest_accept'
+                        : opt.action === 'quest_accept' || opt.action === 'hidden_accept'
                           ? 'sm:col-span-2 bg-gradient-to-r from-[#0369a1] via-[#1d4ed8] to-[#0284c7] hover:brightness-110 border border-[#7dd3fc] text-white py-2.5 px-4 rounded-lg text-xs font-bold shadow-md text-left'
-                          : opt.action === 'close'
-                            ? 'nso-btn-secondary py-2.5 px-4 rounded-lg text-xs font-semibold'
-                            : 'nso-btn py-2.5 px-4 rounded-lg text-xs font-bold'
+                          : opt.action === 'hidden_clue'
+                            ? 'sm:col-span-2 bg-gradient-to-r from-[#581c87] to-[#7e22ce] hover:brightness-110 border border-[#d8b4fe] text-white py-2.5 px-4 rounded-lg text-xs font-bold shadow-md text-left'
+                            : opt.action === 'close'
+                              ? 'nso-btn-secondary py-2.5 px-4 rounded-lg text-xs font-semibold'
+                              : 'nso-btn py-2.5 px-4 rounded-lg text-xs font-bold'
                     }
                   >
                     {opt.label}
@@ -1568,175 +1792,31 @@ export default function GameModal({
             );
           })()}
 
-          {panel === 'worldmap' && (() => {
-            const normalMaps = catalog.mapsMeta.filter((m) => !m.isBossArena);
-            const safeHubIds = new Set([22, 10, 1, 72, 27]);
-            const hubMaps = [22, 10, 1, 72, 27]
-              .map((id) => normalMaps.find((m) => m.id === id))
-              .filter((m): m is NonNullable<typeof m> => Boolean(m));
-            const lowMidMaps = normalMaps
-              .filter((m) => !safeHubIds.has(m.id) && m.id < 31)
-              .sort((a, b) => a.minMobLevel - b.minMobLevel || a.id - b.id);
-            const highFrontierMaps = normalMaps
-              .filter((m) => m.id >= 31 && m.id <= 36)
-              .sort((a, b) => a.minMobLevel - b.minMobLevel || a.id - b.id);
-            const veteranMaps = normalMaps
-              .filter((m) => m.id >= 37)
-              .sort((a, b) => a.minMobLevel - b.minMobLevel || a.id - b.id);
-            const bossMaps = catalog.mapsMeta
-              .filter((m) => m.isBossArena)
-              .sort((a, b) => (a.bossLevel ?? a.maxMobLevel) - (b.bossLevel ?? b.maxMobLevel) || a.id - b.id);
+          {panel === 'events' && (
+            <EventsModal
+              eventsState={eventsState}
+              catalog={catalog}
+              nowMs={eventsNowMs}
+              onClaimLogin={() => onClaimLogin?.()}
+              onClaimDaily={(questId) => onClaimDaily?.(questId)}
+              onClaimBossQuest={(cycleType) => onClaimBossQuest?.(cycleType)}
+              onTravel={onTravel}
+              onOpenWorldMap={() => onOpenPanel?.('worldmap')}
+              onClose={onClose}
+            />
+          )}
 
-            const themeBadge = (m: (typeof normalMaps)[number]): { text: string; cls: string } | null => {
-              if (m.zoneTheme === 'ice_cave') {
-                return { text: 'Hang Băng', cls: 'bg-[#0c4a6e] border-[#38bdf8]/50 text-[#7dd3fc]' };
-              }
-              if (m.zoneTheme === 'snow') {
-                return { text: 'Tuyết', cls: 'bg-[#1e3a5f] border-[#93c5fd]/50 text-[#e0f2fe]' };
-              }
-              if (m.zoneTheme === 'cave') {
-                return { text: 'Hang Động', cls: 'bg-[#292524] border-[#a8a29e]/45 text-[#d6d3d1]' };
-              }
-              return null;
-            };
-
-            const renderMapCard = (m: (typeof normalMaps)[number], fallbackBadge?: string) => {
-              const isCurrent = m.id === player.mapId;
-              const tb = themeBadge(m);
-              return (
-                <button
-                  key={m.id}
-                  type="button"
-                  onClick={() => {
-                    onTravel(m.id);
-                    onClose();
-                  }}
-                  className={`nso-slot rounded-lg p-2.5 text-left hover:border-[#f4b942] transition-colors ${
-                    isCurrent ? 'nso-slot-active' : ''
-                  }`}
-                >
-                  <div className="flex items-center justify-between gap-1">
-                    <span className="text-xs font-bold text-[#ffd97d] truncate">{m.name}</span>
-                    {tb ? (
-                      <span className={`px-1.5 py-0.5 rounded border text-[9px] font-bold shrink-0 ${tb.cls}`}>
-                        {tb.text}
-                      </span>
-                    ) : fallbackBadge ? (
-                      <span className="px-1.5 py-0.5 rounded bg-[#14532d] border border-[#22c55e]/50 text-[9px] font-bold text-[#86efac] shrink-0">
-                        {fallbackBadge}
-                      </span>
-                    ) : null}
-                  </div>
-                  <div className="text-[10px] text-[#cbb08c] font-num mt-0.5">
-                    {m.npcCount > 0 ? `${m.npcCount} NPC · ` : ''}
-                    {m.mobCount > 0 ? `Lv.${m.minMobLevel}-${m.maxMobLevel}` : 'An toàn'}
-                  </div>
-                </button>
-              );
-            };
-
-            return (
-              <div className="space-y-4">
-                <div>
-                  <div className="text-[11px] font-bold uppercase tracking-wider text-[#cbb08c] mb-2">
-                    Làng & Trường Học
-                  </div>
-                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                    {hubMaps.map((m) => renderMapCard(m))}
-                  </div>
-                </div>
-
-                {lowMidMaps.length > 0 && (
-                  <div className="pt-2 border-t border-[#7c5630]/50">
-                    <div className="text-[11px] font-bold uppercase tracking-wider text-[#cbb08c] mb-2">
-                      Khu Luyện Công Tân Thủ & Trung Cấp (Lv.1–22)
-                    </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                      {lowMidMaps.map((m) => renderMapCard(m))}
-                    </div>
-                  </div>
-                )}
-
-                {highFrontierMaps.length > 0 && (
-                  <div className="pt-2 border-t border-[#7c5630]/50">
-                    <div className="text-[11px] font-bold uppercase tracking-wider text-[#86efac] mb-2">
-                      Vùng Đất Biên Ải (Lv.25–48)
-                    </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                      {highFrontierMaps.map((m) => renderMapCard(m, 'Biên ải'))}
-                    </div>
-                  </div>
-                )}
-
-                {veteranMaps.length > 0 && (
-                  <div className="pt-2 border-t border-[#7c5630]/50">
-                    <div className="text-[11px] font-bold uppercase tracking-wider text-[#7dd3fc] mb-2">
-                      Khu Vực Cựu Binh · Hang Động & Núi Tuyết (Lv.48–78)
-                    </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                      {veteranMaps.map((m) => renderMapCard(m, 'Cựu binh'))}
-                    </div>
-                  </div>
-                )}
-
-                {bossMaps.length > 0 && (
-                  <div className="pt-2 border-t border-[#7c5630]/60">
-                    <div className="flex items-center gap-1.5 text-[11px] font-bold uppercase tracking-wider text-[#fca5a5] mb-2">
-                      <Flame className="w-3.5 h-3.5 text-[#f97316]" />
-                      <span>Khu Boss Huyền Thoại (Lv.45–100)</span>
-                    </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                      {bossMaps.map((m) => {
-                        const isCurrent = m.id === player.mapId;
-                        const bossTpl = m.bossTemplateId ? catalog.mobs[String(m.bossTemplateId)] : undefined;
-                        const bossImg = bossTpl?.frames?.[0];
-                        const isLocked = Boolean(m.locked);
-                        return (
-                          <button
-                            key={m.id}
-                            type="button"
-                            disabled={isLocked}
-                            onClick={() => {
-                              if (isLocked) return;
-                              onTravel(m.id);
-                              onClose();
-                            }}
-                            className={`rounded-lg p-2.5 text-left flex items-center gap-2.5 border transition-colors ${
-                              isLocked
-                                ? 'bg-[#1c1410]/70 border-[#574135]/60 opacity-60 cursor-not-allowed'
-                                : isCurrent
-                                  ? 'bg-[#3d1a14]/90 border-[#facc15] shadow-md'
-                                  : 'bg-[#2a1410]/85 border-[#993622]/75 hover:border-[#f97316]'
-                            }`}
-                          >
-                            <div className="w-11 h-11 rounded-lg bg-[#160b08]/80 border border-[#7c2d12]/60 flex items-center justify-center shrink-0 overflow-hidden">
-                              {bossImg ? (
-                                <img src={bossImg} alt={bossTpl?.name ?? m.name} className="w-10 h-10 object-contain" />
-                              ) : (
-                                <Flame className="w-5 h-5 text-[#f97316]" />
-                              )}
-                            </div>
-                            <div className="flex-1 min-w-0">
-                              <div className="flex items-center gap-1">
-                                <span className="text-xs font-bold text-[#fde047] truncate">{m.name}</span>
-                                {isLocked && <Lock className="w-3 h-3 text-[#a68c6b] shrink-0" />}
-                              </div>
-                              <div className="text-[10px] font-num text-[#fca5a5] mt-0.5 flex items-center gap-1.5">
-                                <span>{(m.bossTier ?? 1) >= 2 ? '★★' : '★'} Lv.{m.bossLevel ?? m.maxMobLevel}</span>
-                                <span className="text-[#86efac]">
-                                  {isLocked ? 'Khóa (Phó bản)' : 'Đang mở'}
-                                </span>
-                              </div>
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-              </div>
-            );
-          })()}
+          {panel === 'worldmap' && (
+            <WorldMapView
+              player={player}
+              catalog={catalog}
+              bosses={eventsState?.bosses ?? []}
+              nowMs={eventsNowMs}
+              onTravel={onTravel}
+              onClose={onClose}
+              onOpenEvents={() => onOpenPanel?.('events')}
+            />
+          )}
 
           {panel === 'notebook' && (() => {
             const optList = Object.values(catalog.itemOptions).filter((o) =>
@@ -1819,8 +1899,8 @@ export default function GameModal({
                     </div>
                     <div className="nso-slot rounded-lg p-2.5 text-[10px] text-[#cbb08c] space-y-1">
                       <div>• Quái thường: 10% cơ hội rơi trang bị (từ Lv.5 trở lên), sau đó quay bảng trên.</div>
-                      <div>• Boss ★ (Sơn Tinh, Thủy Tinh): 650.000 HP — chắc chắn rơi 1 trang bị Lv.40–50.</div>
-                      <div>• Đại Boss ★★ (Tử Lôi Diệu Thiên Long, Hỏa Kỳ Lân, Tướng Giặc): 1.2–3.5 triệu HP — chắc chắn rơi trang bị Lv.50 & thông báo toàn máy chủ khi ra đồ Đỏ/Vàng.</div>
+                      <div>• Boss ★ (Bọ Cạp Vương, Ốc Sên Chúa): 650.000 HP — chắc chắn rơi 1 trang bị Lv.40–50.</div>
+                      <div>• Đại Boss ★★ (Heo Rừng Chúa, Bọ Chúa Địa Ngục, Xà Vương Tím): 1.2–3.5 triệu HP — chắc chắn rơi trang bị Lv.50 & thông báo toàn máy chủ khi ra đồ Đỏ/Vàng.</div>
                     </div>
                   </div>
                 )}

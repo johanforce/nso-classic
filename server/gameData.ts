@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   TILE_FLAGS,
+  extractSkillOption,
+  getSkillLevelData,
   type GameCatalog,
   type ItemInstance,
   type ItemOption,
@@ -15,7 +17,7 @@ import {
   type StoreEntry,
   type TaskTemplate,
 } from '../shared/types.ts';
-import { getRarityMeta } from '../shared/rarity.ts';
+import { getRarityMeta, isStackableItemType, MAX_ITEM_STACK } from '../shared/rarity.ts';
 import { applyWorldExpansion } from './worldExpansion.ts';
 
 interface RawGameData {
@@ -61,6 +63,28 @@ if (raw.stores['2'] && !raw.stores['2'].some((e) => e.templateId === CLASS_SWITC
     gold: 0,
     options: [],
   });
+}
+
+export const MOTO_ITEM_ID = 262;
+
+if (!raw.items[String(MOTO_ITEM_ID)]) {
+  raw.items[String(MOTO_ITEM_ID)] = {
+    id: MOTO_ITEM_ID,
+    type: 12,
+    gender: 2,
+    name: 'Xe Moto Hỏa Ảnh',
+    description:
+      'Chiến xa cơ giới hai bánh bí truyền từ bản vẽ cổ của Thợ rèn Kenshinto. Trang bị vào ô Xe để cưỡi và bứt phá tốc độ di chuyển.',
+    level: 15,
+    iconId: 9001,
+    part: -1,
+    isUpToUp: false,
+  };
+}
+
+// Ensure all identical non-equipment items (stones, consumables, scrolls, materials) share stackability
+for (const it of Object.values(raw.items)) {
+  it.isUpToUp = isStackableItemType(it.type);
 }
 
 export const gameData = raw;
@@ -256,6 +280,61 @@ export function createItemInstance(
   };
 }
 
+/**
+ * Merges identical stackable items in a bag into slots capped at MAX_ITEM_STACK (99) each.
+ * Preserves slot order where possible and splits stacks > 99 cleanly into extra slots.
+ */
+export function consolidateStackableBag(bag: ItemInstance[]): ItemInstance[] {
+  const result: ItemInstance[] = [];
+  for (const inst of bag) {
+    if (!inst || inst.quantity <= 0) continue;
+    const tpl = getItemTemplate(inst.templateId);
+    const stackable = Boolean(
+      tpl &&
+        isStackableItemType(tpl.type) &&
+        inst.upgrade === 0 &&
+        (inst.rarity ?? 0) === 0 &&
+        inst.options.length === 0,
+    );
+    if (!stackable) {
+      result.push(inst);
+      continue;
+    }
+
+    let remaining = inst.quantity;
+    // First top up existing slots of the exact same item (< 99)
+    for (const slot of result) {
+      if (remaining <= 0) break;
+      if (
+        slot.templateId === inst.templateId &&
+        slot.upgrade === 0 &&
+        (slot.rarity ?? 0) === 0 &&
+        Boolean(slot.isLock) === Boolean(inst.isLock) &&
+        slot.options.length === 0 &&
+        slot.quantity < MAX_ITEM_STACK
+      ) {
+        const take = Math.min(remaining, MAX_ITEM_STACK - slot.quantity);
+        slot.quantity += take;
+        remaining -= take;
+      }
+    }
+
+    // Spill remaining units into chunks of up to 99 per slot
+    while (remaining > 0) {
+      const chunk = Math.min(remaining, MAX_ITEM_STACK);
+      if (chunk === remaining && remaining === inst.quantity) {
+        result.push({ ...inst, quantity: chunk });
+      } else {
+        result.push(
+          createItemInstance(inst.templateId, chunk, 0, [], inst.sys, Boolean(inst.isLock), 0),
+        );
+      }
+      remaining -= chunk;
+    }
+  }
+  return result;
+}
+
 export function getOptionUnlockUpgrade(optionId: number): number {
   if (optionId === 27 || optionId === 30) return 4;
   if (optionId === 28 || optionId === 31 || optionId === 37) return 8;
@@ -270,7 +349,7 @@ for (const entries of Object.values(raw.stores)) {
   for (const e of entries) {
     if (!e.options || e.options.length === 0) continue;
     const tpl = raw.items[String(e.templateId)];
-    if (!tpl || tpl.type > 11) continue;
+    if (!tpl || tpl.type > 12) continue;
     const cloned = { options: e.options.map((o) => ({ id: o.id, param: o.param })), sys: e.sys ?? 0 };
     if (!directStoreEquipMap.has(e.templateId)) {
       directStoreEquipMap.set(e.templateId, cloned);
@@ -282,6 +361,19 @@ for (const entries of Object.values(raw.stores)) {
 }
 
 export function getAuthenticOptionsForTemplate(templateId: number): { options: ItemOption[]; sys: number } {
+  if (templateId === MOTO_ITEM_ID) {
+    return {
+      options: [
+        { id: 16, param: 75 }, // Tốc độ di chuyển +75%
+        { id: 6, param: 450 }, // HP tối đa +450
+        { id: 5, param: 90 },  // Né đòn +90
+        { id: 30, param: 60 }, // (+4) Hồi HP / 5s
+        { id: 31, param: 15 }, // (+8) Tỉ lệ HP tối đa %
+        { id: 36, param: 80 }, // (+14) Kháng tất cả
+      ],
+      sys: 0,
+    };
+  }
   if (templateId === 246) {
     // Dơi đen: Hỗ trợ tấn công quái
     return { options: [{ id: 0, param: 40 }, { id: 1, param: 40 }], sys: 0 };
@@ -291,7 +383,7 @@ export function getAuthenticOptionsForTemplate(templateId: number): { options: I
     return { options: direct.options.map((o) => ({ id: o.id, param: o.param })), sys: direct.sys };
   }
   const tpl = getItemTemplate(templateId);
-  if (!tpl || tpl.type > 11) return { options: [], sys: 0 };
+  if (!tpl || tpl.type > 12) return { options: [], sys: 0 };
   const candidates = storeEquipByType.get(tpl.type);
   if (!candidates || candidates.length === 0) return { options: [], sys: 0 };
   let best = candidates[0];
@@ -311,7 +403,7 @@ export function backfillMissingItemOptions(p: PrivatePlayerData): boolean {
   const check = (inst: ItemInstance | null | undefined) => {
     if (!inst) return;
     const tpl = getItemTemplate(inst.templateId);
-    if (!tpl || tpl.type > 11) return;
+    if (!tpl || tpl.type > 12) return;
     if (!Array.isArray(inst.options) || inst.options.length === 0) {
       const auth = getAuthenticOptionsForTemplate(inst.templateId);
       if (auth.options.length > 0) {
@@ -354,7 +446,7 @@ export function recomputePlayerStats(p: PrivatePlayerData): void {
     const tpl = getItemTemplate(inst.templateId);
     if (!tpl) continue;
     const upMult = 1 + inst.upgrade * 0.14;
-    const rarityMult = tpl.type <= 11 ? getRarityMeta(inst.rarity).statMult : 1;
+    const rarityMult = tpl.type <= 12 ? getRarityMeta(inst.rarity).statMult : 1;
     const hasRealOpts = Array.isArray(inst.options) && inst.options.length > 0;
 
     // Fallback base stats only when an item has zero real option lines
@@ -471,39 +563,150 @@ export function recomputePlayerStats(p: PrivatePlayerData): void {
     }
   }
 
-  // Passive skill bonuses
+  let passiveExpBonusPct = 0;
+  let passiveSupportBonusPct = 0;
+  let passiveCounterFreezePct = 0;
+  let passiveCounterFreezeMs = 0;
+  let passiveFirstStrikePct = 0;
+  let passiveStunBonusMs = 0;
+
+  // Authentic passive skill bonuses derived directly from skill.levels[point].options
   for (const sk of p.skills) {
     if (sk.point <= 0) continue;
     const tpl = getSkillTemplate(sk.templateId);
-    if (tpl && tpl.type === 0) {
-      equipAtk += sk.point * 12;
-      equipHp += sk.point * 35;
-      equipCrit += Math.floor(sk.point * 0.8);
+    if (!tpl || tpl.type !== 0) continue;
+    const lvlData = getSkillLevelData(tpl, sk.point);
+    const opts = lvlData?.options ?? [];
+    for (const rawOpt of opts) {
+      const opt = extractSkillOption(rawOpt);
+      if (!opt) continue;
+      switch (opt.id) {
+        case 0: // Tấn công ngoại
+          if (isPowerClass || p.classId === 0) equipAtk += opt.param;
+          break;
+        case 1: // Tấn công nội
+          if (!isPowerClass || p.classId === 0) equipAtk += opt.param;
+          break;
+        case 6: // Kunai tâm pháp: tấn công
+        case 7: // Đao tâm pháp: tấn công
+        case 8: // Phi tiêu tâm pháp: tấn công
+        case 9: // Cung tâm pháp: tấn công
+          equipAtk += opt.param;
+          break;
+        case 12: // Độ chính xác
+          equipAccuracy += opt.param;
+          break;
+        case 13: // Phòng thủ
+          equipDef += opt.param;
+          break;
+        case 14: // % Tấn công tâm pháp
+          equipAtkPct += Math.round(opt.param * 0.65);
+          break;
+        case 15: // Phản đòn cận chiến
+          equipReflect += opt.param;
+          break;
+        case 16: // Tốc độ di chuyển / tâm pháp
+          equipSpeedPct += Math.round(opt.param * 0.45);
+          break;
+        case 17: // % HP tối đa
+          equipHpPct += opt.param;
+          break;
+        case 18: // % MP tối đa
+          equipMpPct += opt.param;
+          break;
+        case 19: // Giảm sát thương / phòng thủ bổ sung
+          equipDef += Math.round(opt.param * 0.45);
+          break;
+        case 20: // Kháng hỏa
+          equipResistFire += opt.param;
+          break;
+        case 21: // Kháng băng
+          equipResistIce += opt.param;
+          break;
+        case 22: // Kháng phong
+          equipResistWind += opt.param;
+          break;
+        case 29: // % Kinh nghiệm khi đánh quái
+          passiveExpBonusPct += opt.param;
+          break;
+        case 31: // Né đòn hoàn toàn (%)
+          equipEvasion += opt.param * 4;
+          break;
+        case 33: // Kháng hiệu ứng chung
+          equipResistAll += Math.round(opt.param * 0.25);
+          break;
+        case 61: // Dung hợp hỏa vào nhát đánh đầu tiên (%)
+          passiveFirstStrikePct = Math.max(passiveFirstStrikePct, opt.param);
+          break;
+        case 62: // Giữ chân mục tiêu (+ms choáng/trói)
+          passiveStunBonusMs = Math.max(passiveStunBonusMs, opt.param);
+          break;
+        case 65: // Sát thương đánh chí mạng (%)
+          equipCritDmgPct += opt.param;
+          break;
+        case 66: // Nâng cao hiệu quả hỗ trợ (%)
+          passiveSupportBonusPct = Math.max(passiveSupportBonusPct, opt.param);
+          break;
+        case 69: // Tỉ lệ đóng băng kẻ tấn công (%)
+          passiveCounterFreezePct = Math.max(passiveCounterFreezePct, opt.param);
+          break;
+        case 70: // Thời gian đóng băng phản đòn (ms)
+          passiveCounterFreezeMs = Math.max(passiveCounterFreezeMs, opt.param);
+          break;
+        default:
+          break;
+      }
     }
   }
 
-  const buffBonus = p.buffActiveUntil > Date.now() ? 1.2 : 1;
+  const now = Date.now();
+  let buffAtkMult = 1;
+  let buffDefMult = 1;
+  let buffEvasionBonus = 0;
+  let buffResistBonus = 0;
+  let buffSpeedBonus = 0;
+  for (const eff of p.activeEffects ?? []) {
+    if (eff.kind !== 'buff' || eff.expiresAt <= now) continue;
+    if (eff.atkPctBonus) buffAtkMult += eff.atkPctBonus / 100;
+    else if (eff.atkMult && eff.atkMult > 1) buffAtkMult = Math.max(buffAtkMult, eff.atkMult);
+    if (eff.defPctBonus) buffDefMult += eff.defPctBonus / 100;
+    if (eff.evasionBonus) buffEvasionBonus += eff.evasionBonus;
+    if (eff.resistBonus) buffResistBonus += eff.resistBonus;
+    if (eff.buffKey === 'clone' || eff.buffKey === 'stealth' || eff.buffKey === 'team_aura') {
+      buffSpeedBonus = Math.max(buffSpeedBonus, 24);
+    }
+  }
 
-  p.maxHp = Math.max(100, Math.round((150 + p.vit * 20 + p.level * 25 + equipHp) * (1 + equipHpPct / 100) * buffBonus));
-  p.maxMp = Math.max(80, Math.round((100 + p.int * 15 + p.level * 15 + equipMp) * (1 + equipMpPct / 100) * buffBonus));
+  p.maxHp = Math.max(100, Math.round((150 + p.vit * 20 + p.level * 25 + equipHp) * (1 + equipHpPct / 100)));
+  p.maxMp = Math.max(80, Math.round((100 + p.int * 15 + p.level * 22 + equipMp) * (1 + equipMpPct / 100)));
   const baseStatAtk = isPowerClass ? p.str * 3.5 + p.dex * 0.8 : p.int * 3.2 + p.dex * 1.1;
-  p.atk = Math.max(12, Math.round((18 + baseStatAtk + p.level * 4 + equipAtk) * (1 + equipAtkPct / 100) * buffBonus));
-  p.def = Math.max(2, Math.round(5 + p.vit * 1.1 + p.level * 1.3 + equipDef));
+  p.atk = Math.max(12, Math.round((18 + baseStatAtk + p.level * 4 + equipAtk) * (1 + equipAtkPct / 100) * buffAtkMult));
+  p.def = Math.max(2, Math.round((5 + p.vit * 1.1 + p.level * 1.3 + equipDef) * buffDefMult));
   p.crit = Math.min(60, Math.round(5 + p.dex * 0.25 + equipCrit));
+  const mountedInst = p.equipment['12'];
+  const isMounted = Boolean(mountedInst);
+  const mountSpeedFlat = isMounted ? 75 : 0;
+  const speedCap = isMounted ? 440 : 280;
   p.speed = Math.min(
-    280,
-    Math.round((165 + p.dex * 0.45) * (1 + equipSpeedPct / 100) + (p.buffActiveUntil > Date.now() ? 22 : 0)),
+    speedCap,
+    Math.round((165 + p.dex * 0.45) * (1 + equipSpeedPct / 100) + buffSpeedBonus + mountSpeedFlat),
   );
-  p.evasion = Math.max(0, Math.round(p.dex * 0.6 + equipEvasion));
+  p.evasion = Math.max(0, Math.round(p.dex * 0.6 + equipEvasion + buffEvasionBonus));
   p.accuracy = Math.max(0, Math.round(p.dex * 0.8 + p.level * 2 + equipAccuracy));
   p.reflect = Math.max(0, equipReflect);
   p.critDmgBonus = Math.max(0, equipCritDmgPct);
-  p.resistFire = Math.max(0, equipResistFire);
-  p.resistIce = Math.max(0, equipResistIce);
-  p.resistWind = Math.max(0, equipResistWind);
-  p.resistAll = Math.max(0, equipResistAll);
+  p.resistFire = Math.max(0, equipResistFire + buffResistBonus);
+  p.resistIce = Math.max(0, equipResistIce + buffResistBonus);
+  p.resistWind = Math.max(0, equipResistWind + buffResistBonus);
+  p.resistAll = Math.max(0, equipResistAll + buffResistBonus);
   p.hpRegen5s = Math.max(0, equipHpRegen5s);
   p.mpRegen5s = Math.max(0, equipMpRegen5s);
+  p.expBonusPct = passiveExpBonusPct;
+  p.supportBonusPct = passiveSupportBonusPct;
+  p.counterFreezePct = passiveCounterFreezePct;
+  p.counterFreezeMs = passiveCounterFreezeMs > 0 ? Math.max(1200, passiveCounterFreezeMs * 2) : 0;
+  p.firstStrikePct = passiveFirstStrikePct;
+  p.stunBonusMs = passiveStunBonusMs;
   p.expToNext = getExpForLevel(p.level);
 
   p.hp = Math.min(p.hp, p.maxHp);
@@ -516,4 +719,5 @@ export function recomputePlayerStats(p: PrivatePlayerData): void {
   p.armorTemplateId = p.equipment['2'] ? p.equipment['2']!.templateId : null;
   p.maskTemplateId = p.equipment['11'] ? p.equipment['11']!.templateId : null;
   p.petTemplateId = p.equipment['10'] ? p.equipment['10']!.templateId : null;
+  p.mountTemplateId = mountedInst ? mountedInst.templateId : null;
 }

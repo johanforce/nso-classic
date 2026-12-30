@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowUp, MessageCircle, PackageOpen, Plus, Swords } from 'lucide-react';
+import { PackageOpen, Plus, Swords } from 'lucide-react';
 import {
   getSkillCooldownMs,
   getSkillManaCost,
@@ -14,22 +14,19 @@ interface MobileCombatPadProps {
   hpCount: number;
   mpCount: number;
   cooldowns: Record<number, number>;
-  hasNearbyNpc: boolean;
   hasNearbyDrop: boolean;
   onAttack: (skillTemplateId?: number) => void;
-  onJump: () => void;
   onQuickPotion: (kind: 'hp' | 'mp') => void;
   onPickupNearest: () => void;
-  onInteractNearestNpc: () => void;
   onOpenSkills: () => void;
 }
 
-// Quarter-circle arc offsets (relative to bottom-right anchor) for slots 2..5
+// Quarter-circle arc offsets (relative to bottom-right anchor) hugging the 72x72 attack button (~10px gap)
 const SKILL_ARC_OFFSETS: Array<{ right: number; bottom: number }> = [
-  { right: 98, bottom: 2 },   // Slot 2 (left of basic attack)
-  { right: 88, bottom: 56 },  // Slot 3 (lower-diagonal)
-  { right: 54, bottom: 98 },  // Slot 4 (upper-diagonal)
-  { right: 2, bottom: 108 },  // Slot 5 (above basic attack)
+  { right: 84, bottom: 3 },   // Slot 2 (left of basic attack)
+  { right: 79, bottom: 48 },  // Slot 3 (lower-diagonal)
+  { right: 46, bottom: 80 },  // Slot 4 (upper-diagonal)
+  { right: 1, bottom: 83 },   // Slot 5 (above basic attack)
 ];
 
 export default function MobileCombatPad({
@@ -38,13 +35,10 @@ export default function MobileCombatPad({
   hpCount,
   mpCount,
   cooldowns,
-  hasNearbyNpc,
   hasNearbyDrop,
   onAttack,
-  onJump,
   onQuickPotion,
   onPickupNearest,
-  onInteractNearestNpc,
   onOpenSkills,
 }: MobileCombatPadProps) {
   const holdTimerRef = useRef<number | null>(null);
@@ -80,8 +74,16 @@ export default function MobileCombatPad({
     }
   };
 
-  const primarySkillId = player.hotbar[0] ?? 0;
-  const primarySkillTpl = catalog.skills[String(primarySkillId)];
+  const isValidHotbarSkill = (stid: number | null | undefined): stid is number => {
+    if (stid === null || stid === undefined || stid === 0) return false;
+    const skTpl = catalog.skills[String(stid)];
+    if (!skTpl || skTpl.type === 0) return false;
+    return player.skills.some((s) => s.templateId === stid && s.point > 0);
+  };
+
+  const hasBoundPrimary = isValidHotbarSkill(player.hotbar[0]);
+  const primarySkillId = hasBoundPrimary ? player.hotbar[0]! : 0;
+  const primarySkillTpl = hasBoundPrimary ? catalog.skills[String(primarySkillId)] : null;
 
   const startHoldAttack = (e: React.PointerEvent<HTMLButtonElement>) => {
     e.preventDefault();
@@ -118,105 +120,75 @@ export default function MobileCombatPad({
 
   return (
     <div
-      className="relative w-[228px] h-[176px] touch-none select-none pointer-events-auto"
+      className="relative w-[184px] h-[142px] touch-none select-none pointer-events-auto"
       onContextMenu={(e) => e.preventDefault()}
     >
-      {/* Contextual NPC / Loot quick triggers floating cleanly beside combat wheel */}
-      {(hasNearbyNpc || hasNearbyDrop) && (
-        <div className="absolute right-[156px] bottom-[8px] flex flex-col gap-1.5 items-end">
-          {hasNearbyNpc && (
-            <button
-              type="button"
-              onPointerDown={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onInteractNearestNpc();
-              }}
-              className="nso-btn min-h-[42px] px-3 rounded-full text-xs font-bold flex items-center gap-1.5 shadow-lg whitespace-nowrap"
-            >
-              <MessageCircle className="w-3.5 h-3.5" />
-              NPC
-            </button>
-          )}
-          {hasNearbyDrop && (
-            <button
-              type="button"
-              onPointerDown={(e) => {
-                e.preventDefault();
-                e.stopPropagation();
-                onPickupNearest();
-              }}
-              className="nso-btn-secondary min-h-[42px] px-3 rounded-full text-xs font-bold text-[#7dd3fc] flex items-center gap-1.5 shadow-lg whitespace-nowrap"
-            >
-              <PackageOpen className="w-3.5 h-3.5" />
-              Nhặt đồ
-            </button>
-          )}
+      {/* Contextual Loot quick trigger floating cleanly above potions & left of Slot 4 */}
+      {hasNearbyDrop && (
+        <div className="absolute right-[100px] bottom-[98px] flex flex-col gap-1.5 items-end">
+          <button
+            type="button"
+            onPointerDown={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onPickupNearest();
+            }}
+            className="nso-btn-secondary min-h-[38px] px-3 rounded-full text-xs font-bold text-[#7dd3fc] flex items-center gap-1.5 shadow-lg whitespace-nowrap"
+          >
+            <PackageOpen className="w-3.5 h-3.5" />
+            Nhặt đồ
+          </button>
         </div>
       )}
 
-      {/* Quick HP / MP Potions tucked left of the skill wheel */}
-      <div className="absolute right-[148px] bottom-[62px] flex flex-col gap-2">
-        <button
-          type="button"
-          onPointerDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            onQuickPotion('hp');
-          }}
-          className="relative w-11 h-11 rounded-full nso-slot flex items-center justify-center border-[#ef4444]/80 active:scale-95 transition-transform shadow-md"
-          title="Bơm HP"
-        >
-          <img src={getIconUrl(959)} alt="HP" className="w-6 h-6 pixelated" />
-          <span className="absolute -bottom-1 -right-0.5 text-[9px] font-num font-bold bg-[#7f1d1d] border border-[#fca5a5]/60 px-1 rounded-full text-white leading-tight">
-            {hpCount}
-          </span>
-        </button>
-
-        <button
-          type="button"
-          onPointerDown={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            onQuickPotion('mp');
-          }}
-          className="relative w-11 h-11 rounded-full nso-slot flex items-center justify-center border-[#38bdf8]/80 active:scale-95 transition-transform shadow-md"
-          title="Bơm Chakra"
-        >
-          <img src={getIconUrl(958)} alt="MP" className="w-6 h-6 pixelated" />
-          <span className="absolute -bottom-1 -right-0.5 text-[9px] font-num font-bold bg-[#1e3a8a] border border-[#93c5fd]/60 px-1 rounded-full text-white leading-tight">
-            {mpCount}
-          </span>
-        </button>
-      </div>
-
-      {/* Dedicated Jump Button */}
+      {/* Quick HP (đỏ) Potion tucked tightly beside Skill Slot 2 */}
       <button
         type="button"
         onPointerDown={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          onJump();
+          onQuickPotion('hp');
         }}
-        className="absolute right-[112px] bottom-[118px] w-11 h-11 rounded-full nso-btn-secondary border-[#f4c87a]/70 flex items-center justify-center active:scale-90 transition-transform shadow-md"
-        title="Nhảy"
-        aria-label="Nhảy"
+        style={{ right: 132, bottom: 3 }}
+        className="absolute w-[42px] h-[42px] rounded-full nso-slot flex items-center justify-center border-[#ef4444]/85 active:scale-95 transition-transform shadow-md"
+        title="Bơm HP"
       >
-        <ArrowUp className="w-5 h-5 text-[#ffd97d]" />
+        <img src={getIconUrl(959)} alt="HP" className="w-6 h-6 pixelated" />
+        <span className="absolute -bottom-1 -right-0.5 text-[9px] font-num font-bold bg-[#7f1d1d] border border-[#fca5a5]/60 px-1 rounded-full text-white leading-tight">
+          {hpCount}
+        </span>
+      </button>
+
+      {/* Quick MP (xanh) Potion tucked tightly beside Skill Slot 3 */}
+      <button
+        type="button"
+        onPointerDown={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          onQuickPotion('mp');
+        }}
+        style={{ right: 127, bottom: 48 }}
+        className="absolute w-[42px] h-[42px] rounded-full nso-slot flex items-center justify-center border-[#38bdf8]/85 active:scale-95 transition-transform shadow-md"
+        title="Bơm Chakra"
+      >
+        <img src={getIconUrl(958)} alt="MP" className="w-6 h-6 pixelated" />
+        <span className="absolute -bottom-1 -right-0.5 text-[9px] font-num font-bold bg-[#1e3a8a] border border-[#93c5fd]/60 px-1 rounded-full text-white leading-tight">
+          {mpCount}
+        </span>
       </button>
 
       {/* MOBA Quarter-Circle Skill Arc (Hotbar slots 2..5) */}
       {[1, 2, 3, 4].map((slotIdx, arcIdx) => {
         const stid = player.hotbar[slotIdx];
         const pos = SKILL_ARC_OFFSETS[arcIdx];
-        if (stid === null || stid === undefined) {
+        if (!isValidHotbarSkill(stid)) {
           return (
             <button
               key={slotIdx}
               type="button"
               onClick={onOpenSkills}
               style={{ right: pos.right, bottom: pos.bottom }}
-              className="absolute w-11 h-11 rounded-full bg-[#1a110b]/60 border border-dashed border-[#8a643c]/65 flex items-center justify-center text-[#9e815e] active:scale-95 transition-transform"
+              className="absolute w-[42px] h-[42px] rounded-full bg-[#1a110b]/60 border border-dashed border-[#8a643c]/65 flex items-center justify-center text-[#9e815e] active:scale-95 transition-transform"
               title="Gán chiêu thức"
             >
               <Plus className="w-4 h-4 opacity-70" />
@@ -235,15 +207,15 @@ export default function MobileCombatPad({
               onAttack(stid);
             }}
             style={{ right: pos.right, bottom: pos.bottom }}
-            className={`absolute w-12 h-12 rounded-full nso-slot overflow-hidden flex items-center justify-center active:scale-90 transition-transform shadow-lg ${
+            className={`absolute w-[42px] h-[42px] rounded-full nso-slot overflow-hidden flex items-center justify-center active:scale-90 transition-transform shadow-lg ${
               info.notEnoughMana ? 'opacity-55 border-[#64748b]' : 'border-[#f4c87a]/85'
             }`}
             title={info.skTpl?.name ?? `Chiêu ${slotIdx + 1}`}
           >
             {info.skTpl ? (
-              <img src={getIconUrl(info.skTpl.iconId)} alt={info.skTpl.name} className="w-7 h-7 pixelated" />
+              <img src={getIconUrl(info.skTpl.iconId)} alt={info.skTpl.name} className="w-6 h-6 pixelated" />
             ) : (
-              <Swords className="w-5 h-5 text-[#ffd97d]" />
+              <Swords className="w-4 h-4 text-[#ffd97d]" />
             )}
 
             {/* Live sweep cooldown overlay */}

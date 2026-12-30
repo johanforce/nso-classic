@@ -189,3 +189,77 @@ export const privateMessages = pgTable('private_messages', {
   text: text('text').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });
+
+export interface PlayerDailyProgressJson {
+  kills: number;
+  caveKills: number;
+  upgrades: number;
+  yenEarned: number;
+  claimed: string[];
+}
+
+export const bossRaidCycles = pgTable(
+  'boss_raid_cycles',
+  {
+    id: serial('id').primaryKey(),
+    bossMapId: integer('boss_map_id').notNull(),
+    cycleKey: text('cycle_key').notNull(),
+    cycleType: text('cycle_type').notNull(), // 'weekly' | 'monthly'
+    bossTemplateId: integer('boss_template_id').notNull(),
+    bossName: text('boss_name').notNull(),
+    maxHp: bigint('max_hp', { mode: 'number' }).notNull(),
+    currentHp: bigint('current_hp', { mode: 'number' }).notNull(),
+    status: text('status').notNull().default('active'), // 'active' | 'defeated' | 'expired'
+    lastMilestonePct: integer('last_milestone_pct').notNull().default(100),
+    topDamagerId: text('top_damager_id'),
+    topDamagerName: text('top_damager_name'),
+    topDamage: bigint('top_damage', { mode: 'number' }).notNull().default(0),
+    finisherId: text('finisher_id'),
+    finisherName: text('finisher_name'),
+    announcedUpcoming: boolean('announced_upcoming').notNull().default(false),
+    announcedSpawn: boolean('announced_spawn').notNull().default(false),
+    rewardsGranted: boolean('rewards_granted').notNull().default(false),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('boss_raid_cycles_map_cycle_idx').on(table.bossMapId, table.cycleKey)],
+);
+
+export const bossRaidDamage = pgTable(
+  'boss_raid_damage',
+  {
+    id: serial('id').primaryKey(),
+    cycleId: integer('cycle_id')
+      .notNull()
+      .references(() => bossRaidCycles.id, { onDelete: 'cascade' }),
+    playerId: text('player_id')
+      .notNull()
+      .references(() => players.id, { onDelete: 'cascade' }),
+    playerName: text('player_name').notNull(),
+    damage: bigint('damage', { mode: 'number' }).notNull().default(0),
+    rewardClaimed: boolean('reward_claimed').notNull().default(false),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('boss_raid_damage_cycle_player_idx').on(table.cycleId, table.playerId)],
+);
+
+export const playerEvents = pgTable('player_events', {
+  playerId: text('player_id')
+    .primaryKey()
+    .references(() => players.id, { onDelete: 'cascade' }),
+  loginDay: integer('login_day').notNull().default(0),
+  lastLoginClaimDate: text('last_login_claim_date'),
+  dailyDateKey: text('daily_date_key').notNull().default(''),
+  dailyJson: jsonb('daily_json')
+    .$type<PlayerDailyProgressJson>()
+    .notNull()
+    .default({ kills: 0, caveKills: 0, upgrades: 0, yenEarned: 0, claimed: [] }),
+  weeklyKey: text('weekly_key').notNull().default(''),
+  weeklyBossDamage: bigint('weekly_boss_damage', { mode: 'number' }).notNull().default(0),
+  weeklyBossKills: integer('weekly_boss_kills').notNull().default(0),
+  weeklyBossClaimed: boolean('weekly_boss_claimed').notNull().default(false),
+  monthlyKey: text('monthly_key').notNull().default(''),
+  monthlyBossDamage: bigint('monthly_boss_damage', { mode: 'number' }).notNull().default(0),
+  monthlyBossKills: integer('monthly_boss_kills').notNull().default(0),
+  monthlyBossClaimed: boolean('monthly_boss_claimed').notNull().default(false),
+  updatedAt: timestamp('updated_at').defaultNow().notNull(),
+});

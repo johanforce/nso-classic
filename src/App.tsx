@@ -6,6 +6,7 @@ import {
   type ChatMessage,
   type DuelActivePayload,
   type DuelInvitePayload,
+  type EventsStatePayload,
   type GameCatalog,
   type ItemDropState,
   type LeaderboardEntry,
@@ -106,6 +107,16 @@ export default function App() {
   const [activeTrade, setActiveTrade] = useState<TradeSessionPayload | null>(null);
   const [duelInvite, setDuelInvite] = useState<DuelInvitePayload | null>(null);
   const [activeDuel, setActiveDuel] = useState<DuelActivePayload | null>(null);
+  const [eventsState, setEventsState] = useState<EventsStatePayload | null>(null);
+  const [eventsNowMs, setEventsNowMs] = useState<number>(() => Date.now());
+  const [bossBanner, setBossBanner] = useState<{
+    id: string;
+    title: string;
+    subtitle: string;
+    tone: 'upcoming' | 'spawn' | 'hp' | 'defeat' | 'expired';
+    bossMapId?: number;
+  } | null>(null);
+  const bossBannerTimerRef = useRef<number | null>(null);
 
   const { isMobile, isPortrait, isFullscreen, requestLandscapeFullscreen } = useMobileGameMode();
 
@@ -290,16 +301,27 @@ export default function App() {
     activePanelRef.current = activePanel;
   }, [activePanel]);
 
-  // Preload all skill effect & projectile sprites for learned skills + hotbar so first cast renders smoothly
+  useEffect(() => {
+    if (activePanel !== 'worldmap' && activePanel !== 'events') return;
+    setEventsNowMs(Date.now());
+    const id = window.setInterval(() => setEventsNowMs(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, [activePanel]);
+
+  // Preload all skill effect & projectile sprites for learned skills, hotbar, and class skill tree so first cast never drops frames
   useEffect(() => {
     if (!player) return;
     const ids = new Set<number>([0]);
     for (const sk of player.skills) ids.add(sk.templateId);
     for (const h of player.hotbar) {
-      if (h !== null) ids.add(h);
+      if (h !== null && h > 0) ids.add(h);
+    }
+    const cls = catalog?.classes?.[String(player.classId)];
+    if (cls?.skillTemplateIds) {
+      for (const sid of cls.skillTemplateIds) ids.add(sid);
     }
     preloadSkillAssets(Array.from(ids));
-  }, [player?.skills, player?.hotbar, player?.classId]);
+  }, [player?.skills, player?.hotbar, player?.classId, catalog]);
 
   // Connect WebSocket once authenticated (with automatic reconnect on transient drops)
   useEffect(() => {
@@ -458,7 +480,16 @@ export default function App() {
           setPlayer(msg.player);
           const selfPub = playersRef.current.get(msg.player.id);
           if (selfPub) {
-            Object.assign(selfPub, msg.player);
+            const { x, y, vx, vy, dir, state, lastAttackAt } = selfPub;
+            Object.assign(selfPub, msg.player, {
+              x,
+              y,
+              vx,
+              vy,
+              dir,
+              state,
+              lastAttackAt,
+            });
           }
           break;
         }
@@ -657,6 +688,29 @@ export default function App() {
           );
           break;
 
+        case 'events:state':
+          setEventsState(msg.events);
+          setEventsNowMs(Date.now());
+          break;
+
+        case 'boss:banner': {
+          const id = `bb_${Date.now()}`;
+          setBossBanner({
+            id,
+            title: msg.title,
+            subtitle: msg.subtitle,
+            tone: msg.tone,
+            bossMapId: msg.bossMapId,
+          });
+          if (bossBannerTimerRef.current) {
+            window.clearTimeout(bossBannerTimerRef.current);
+          }
+          bossBannerTimerRef.current = window.setTimeout(() => {
+            setBossBanner((cur) => (cur?.id === id ? null : cur));
+          }, 7500);
+          break;
+        }
+
         case 'pong': {
           const rtt = Math.max(0, Math.round(performance.now() - msg.ts));
           if (rtt < 15000) {
@@ -751,7 +805,7 @@ export default function App() {
       cooldownRef.current = { ...cooldownRef.current, [skillId]: nowMs + cdMs };
       setCooldowns(cooldownRef.current);
 
-      physicsRef.current.attackAnimUntil = performance.now() + 240;
+      physicsRef.current.attackAnimUntil = performance.now() + 360;
       const selfPub = playersRef.current.get(p.id);
       if (selfPub) {
         selfPub.lastAttackAt = performance.now();
@@ -857,8 +911,16 @@ export default function App() {
       }
       if (['1', '2', '3', '4', '5'].includes(k)) {
         const idx = Number(k) - 1;
-        const stid = selfRef.current?.hotbar[idx];
-        if (stid !== null && stid !== undefined) triggerAttack(stid);
+        const me = selfRef.current;
+        const cat = catalogRef.current;
+        const stid = me?.hotbar[idx] ?? null;
+        if (stid !== null && stid !== 0) {
+          const learned = me?.skills.find((s) => s.templateId === stid && s.point > 0);
+          const tpl = cat?.skills[String(stid)];
+          if (learned && (!tpl || tpl.type !== 0)) {
+            triggerAttack(stid);
+          }
+        }
       }
       if (k === 'q') {
         sendWs({ type: 'potion:quick', kind: 'hp' });
@@ -912,7 +974,7 @@ export default function App() {
       const me = selfRef.current;
 
       if (canvas && mp && cat && me) {
-        const dpr = Math.min(2, window.devicePixelRatio || 1);
+        const dpr = Math.min(3, window.devicePixelRatio || 1);
         const viewW = window.innerWidth;
         const viewH = window.innerHeight;
         const targetW = Math.round(viewW * dpr);
@@ -1068,9 +1130,9 @@ export default function App() {
           camRef.current.x += (targetCamX - camRef.current.x) * Math.min(1, dt * 8);
           camRef.current.y += (targetCamY - camRef.current.y) * Math.min(1, dt * 8);
 
-          // Prune expired FX & drop collect animations (skill animations can run up to ~1.5s, boss_defeat ~2.4s)
+          // Prune expired FX & drop collect animations (high-tier skill animations can run up to ~2.2s, boss_defeat ~2.4s)
           fxRef.current = fxRef.current.filter((fx) =>
-            now - fx.timestamp < (fx.kind === 'boss_defeat' ? 2400 : fx.kind === 'levelup' || fx.kind === 'skill' ? 1500 : 950),
+            now - fx.timestamp < (fx.kind === 'boss_defeat' ? 2400 : fx.kind === 'skill' ? 2400 : fx.kind === 'levelup' ? 1500 : fx.kind === 'mob_attack' ? 500 : 950),
           );
           collectingDropsRef.current = collectingDropsRef.current.filter((c) => now - c.startAt < 260);
           mobDeathAnimsRef.current = mobDeathAnimsRef.current.filter(
@@ -1325,6 +1387,7 @@ export default function App() {
         socialBadgeCount={
           social.incoming.length + Object.values(unreadPmByPeer).reduce((sum, n) => sum + n, 0)
         }
+        eventsBadgeCount={(eventsState?.claimableCount ?? 0) + (eventsState?.activeBossCount ?? 0)}
         isSafeMap={SAFE_MAP_IDS.has(map.id)}
         onTogglePkMode={() => {
           sendWs({ type: 'pk:toggle', enabled: !player.pkMode });
@@ -1334,6 +1397,8 @@ export default function App() {
             sendWs({ type: 'leaderboard:get' });
           } else if (panel === 'social') {
             sendWs({ type: 'social:get' });
+          } else if (panel === 'events' || panel === 'worldmap') {
+            sendWs({ type: 'events:get' });
           }
           setActivePanel((cur) => (cur === panel ? null : panel));
         }}
@@ -1377,7 +1442,18 @@ export default function App() {
         npcDialog={npcDialog}
         activeStoreType={activeStoreType}
         leaderboard={leaderboard}
+        eventsState={eventsState}
+        eventsNowMs={eventsNowMs}
         onClose={() => setActivePanel(null)}
+        onOpenPanel={(panel) => {
+          if (panel === 'events' || panel === 'worldmap') {
+            sendWs({ type: 'events:get' });
+          }
+          setActivePanel(panel);
+        }}
+        onClaimLogin={() => sendWs({ type: 'events:claimLogin' })}
+        onClaimDaily={(questId) => sendWs({ type: 'events:claimDaily', questId })}
+        onClaimBossQuest={(cycleType) => sendWs({ type: 'events:claimBossQuest', cycleType })}
         onUseItem={(uid) => {
           sendWs({ type: 'item:use', uid });
         }}
@@ -1417,10 +1493,15 @@ export default function App() {
             opt.action === 'heal' ||
             opt.action === 'save' ||
             opt.action === 'quest_accept' ||
-            opt.action === 'quest_complete'
+            opt.action === 'quest_complete' ||
+            opt.action === 'hidden_clue' ||
+            opt.action === 'hidden_accept' ||
+            opt.action === 'hidden_complete'
           ) {
             sendWs({ type: 'npc:action', action: opt.action, npcId: npcDialog?.npcId });
-            setActivePanel(null);
+            if (opt.action !== 'hidden_clue') {
+              setActivePanel(null);
+            }
           } else if (opt.action === 'leaderboard') {
             sendWs({ type: 'leaderboard:get' });
             setActivePanel('leaderboard');
@@ -1502,6 +1583,37 @@ export default function App() {
           sendWs({ type: 'duel:forfeit' });
         }}
       />
+
+      {bossBanner && (
+        <div
+          key={bossBanner.id}
+          onClick={() => {
+            if (bossBanner.bossMapId && (bossBanner.tone === 'spawn' || bossBanner.tone === 'hp')) {
+              sendWs({ type: 'events:get' });
+              setActivePanel('events');
+            }
+            setBossBanner(null);
+          }}
+          className={`fixed top-3 left-1/2 -translate-x-1/2 z-50 cursor-pointer max-w-[92vw] sm:max-w-[520px] px-4 py-2.5 rounded-xl border shadow-2xl text-center transition-all ${
+            bossBanner.tone === 'spawn'
+              ? 'bg-gradient-to-r from-[#581c87]/95 via-[#7f1d1d]/95 to-[#9a3412]/95 border-[#fde047] text-[#fef9c3]'
+              : bossBanner.tone === 'hp'
+                ? 'bg-gradient-to-r from-[#7f1d1d]/95 via-[#991b1b]/95 to-[#7c2d12]/95 border-[#fca5a5] text-[#fee2e2]'
+                : bossBanner.tone === 'defeat'
+                  ? 'bg-gradient-to-r from-[#14532d]/95 via-[#854d0e]/95 to-[#14532d]/95 border-[#fde047] text-[#fef9c3]'
+                  : bossBanner.tone === 'upcoming'
+                    ? 'bg-gradient-to-r from-[#3b0764]/95 via-[#78350f]/95 to-[#3b0764]/95 border-[#fbbf24] text-[#fef3c7]'
+                    : 'bg-[#1f1924]/95 border-[#94a3b8] text-[#e2e8f0]'
+          }`}
+        >
+          <div className="font-display text-sm sm:text-base font-extrabold tracking-wide drop-shadow">
+            {bossBanner.title}
+          </div>
+          <div className="text-[11px] sm:text-xs font-medium opacity-95 mt-0.5">
+            {bossBanner.subtitle}
+          </div>
+        </div>
+      )}
 
       {showAdmin && (
         <AdminDashboard

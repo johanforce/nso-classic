@@ -169,9 +169,9 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
     id: 4,
     chapter: 1,
     name: 'Tuần tra Rừng trúc',
-    targetLabel: 'Hạ Dơi hoặc Bướm lửa',
+    targetLabel: 'Hạ Dơi hoặc Ong lửa',
     locationHint: 'Rừng trúc Utra',
-    storyText: 'Thám thính Rừng trúc Utra, đẩy lùi Dơi đêm và Bướm lửa.',
+    storyText: 'Thám thính Rừng trúc Utra, đẩy lùi Dơi đêm và Ong lửa.',
     mobTemplateIds: [13, 14],
     questType: 'mob',
     requiredCount: 8,
@@ -393,8 +393,8 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 18,
     chapter: 2,
-    name: 'Bướm lửa tung cánh',
-    targetLabel: 'Hạ Bướm lửa tại Rừng trúc Utra',
+    name: 'Ong lửa tung cánh',
+    targetLabel: 'Hạ Ong lửa tại Rừng trúc Utra',
     locationHint: 'Rừng trúc Utra',
     mobTemplateIds: [14],
     questType: 'mob',
@@ -432,7 +432,7 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
     name: 'Hành trình Rừng Mishima',
     targetLabel: 'Tiến vào Rừng Mishima',
     locationHint: 'Rừng Mishima (cửa đông Rừng trúc)',
-    storyText: 'Rừng Mishima rộng lớn với hàng chục Kiếm quỷ và Piranha đang canh giữ.',
+    storyText: 'Rừng Mishima rộng lớn với hàng chục Ninja hắc ám và Piranha đang canh giữ.',
     mobTemplateIds: [],
     questType: 'visit_map',
     targetMapId: 7,
@@ -457,8 +457,8 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 22,
     chapter: 3,
-    name: 'Kiếm quỷ tuần tra',
-    targetLabel: 'Hạ Kiếm quỷ ở Rừng Mishima',
+    name: 'Ninja hắc ám tuần tra',
+    targetLabel: 'Hạ Ninja hắc ám ở Rừng Mishima',
     locationHint: 'Rừng Mishima',
     mobTemplateIds: [17],
     questType: 'mob',
@@ -531,8 +531,8 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 27,
     chapter: 3,
-    name: 'Sâu xanh bờ sông',
-    targetLabel: 'Hạ Sâu xanh tại Sông Watamaro',
+    name: 'Cua đỏ bờ sông',
+    targetLabel: 'Hạ Cua đỏ tại Sông Watamaro',
     locationHint: 'Sông Watamaro',
     mobTemplateIds: [20],
     questType: 'mob',
@@ -544,8 +544,8 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 28,
     chapter: 3,
-    name: 'Piranha đỏ rực',
-    targetLabel: 'Hạ Piranha đỏ tại Sông Watamaro',
+    name: 'Bộ xương cầm kiếm',
+    targetLabel: 'Hạ Bộ xương tại Sông Watamaro',
     locationHint: 'Sông Watamaro',
     mobTemplateIds: [21],
     questType: 'mob',
@@ -593,8 +593,8 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 31,
     chapter: 4,
-    name: 'Quét sạch Chuột đồng',
-    targetLabel: 'Hạ Chuột đồng tại Nghĩa địa Izuko',
+    name: 'Quét sạch Xác ướp 1 mắt',
+    targetLabel: 'Hạ Xác ướp 1 mắt tại Nghĩa địa Izuko',
     locationHint: 'Nghĩa địa Izuko',
     mobTemplateIds: [22],
     questType: 'mob',
@@ -606,8 +606,8 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 32,
     chapter: 4,
-    name: 'Đẩy lùi Piranha đỏ',
-    targetLabel: 'Hạ Piranha đỏ tại Nghĩa địa Izuko',
+    name: 'Đẩy lùi Bộ xương',
+    targetLabel: 'Hạ Bộ xương tại Nghĩa địa Izuko',
     locationHint: 'Nghĩa địa Izuko',
     mobTemplateIds: [21],
     questType: 'mob',
@@ -761,8 +761,8 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 41,
     chapter: 5,
-    name: 'Bầy Cánh cam hóa thạch',
-    targetLabel: 'Hạ Cánh cam trong Hang Đá Obake',
+    name: 'Bầy Bọ sắt xám hóa thạch',
+    targetLabel: 'Hạ Bọ sắt xám trong Hang Đá Obake',
     locationHint: 'Hang Đá Obake',
     mobTemplateIds: [11],
     questType: 'mob',
@@ -836,8 +836,8 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 46,
     chapter: 5,
-    name: 'Diệt trừ Muỗi rừng & Quỷ 1 chân',
-    targetLabel: 'Hạ Muỗi rừng hoặc Quỷ 1 chân tại Rừng Sương Mù',
+    name: 'Diệt trừ Chuồn chuồn xanh & Quỷ 1 chân',
+    targetLabel: 'Hạ Chuồn chuồn xanh hoặc Quỷ 1 chân tại Rừng Sương Mù',
     locationHint: 'Rừng Sương Mù',
     mobTemplateIds: [8, 9],
     questType: 'mob',
@@ -871,7 +871,7 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
     id: 48,
     chapter: 5,
     name: 'Mở đường Rừng Sương Mù',
-    targetLabel: 'Hạ Bọ nón cối tại Rừng Sương Mù',
+    targetLabel: 'Hạ Bọ gai tại Rừng Sương Mù',
     locationHint: 'Rừng Sương Mù',
     mobTemplateIds: [18],
     questType: 'mob',
@@ -955,7 +955,7 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
     id: 53,
     chapter: 6,
     name: 'Chiến sự Thung Lũng Kuro',
-    targetLabel: 'Hạ Kiếm quỷ, Chuồn chuồn hoặc Ốc đá',
+    targetLabel: 'Hạ Ninja hắc ám, Chuồn chuồn hoặc Ốc đá',
     locationHint: 'Thung Lũng Kuro',
     mobTemplateIds: [17, 19, 15],
     questType: 'mob',
@@ -1017,8 +1017,8 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 57,
     chapter: 6,
-    name: 'Bướm lửa trên nền tuyết',
-    targetLabel: 'Hạ Bướm lửa hoặc Bọ nón cối tại Đèo Tuyết Sơn',
+    name: 'Ong lửa trên nền tuyết',
+    targetLabel: 'Hạ Ong lửa hoặc Bọ gai tại Đèo Tuyết Sơn',
     locationHint: 'Đèo Tuyết Sơn',
     mobTemplateIds: [14, 18],
     questType: 'mob',
@@ -1030,8 +1030,8 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 58,
     chapter: 6,
-    name: 'Sâu xanh tuyết phủ',
-    targetLabel: 'Hạ Sâu xanh tại Đèo Tuyết Sơn',
+    name: 'Cua đỏ tuyết phủ',
+    targetLabel: 'Hạ Cua đỏ tại Đèo Tuyết Sơn',
     locationHint: 'Đèo Tuyết Sơn',
     mobTemplateIds: [20],
     questType: 'mob',
@@ -1080,7 +1080,7 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
     id: 61,
     chapter: 7,
     name: 'Thanh trừng Đầm Lầy',
-    targetLabel: 'Hạ Piranha đỏ, Chuột đồng hoặc Quỷ 1 chân',
+    targetLabel: 'Hạ Bộ xương, Xác ướp 1 mắt hoặc Quỷ 1 chân',
     locationHint: 'Đầm Lầy Huyết Ảnh',
     mobTemplateIds: [21, 22, 9],
     questType: 'mob',
@@ -1156,7 +1156,7 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
     id: 66,
     chapter: 7,
     name: 'Quét sạch Cổ Mộ Bạch Long',
-    targetLabel: 'Hạ Kiếm quỷ, Dơi hoặc Chuột đồng tại Cổ Mộ',
+    targetLabel: 'Hạ Ninja hắc ám, Dơi hoặc Xác ướp 1 mắt tại Cổ Mộ',
     locationHint: 'Cổ Mộ Bạch Long',
     mobTemplateIds: [17, 13, 22],
     questType: 'mob',
@@ -1261,7 +1261,7 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
     id: 73,
     chapter: 8,
     name: 'Quái hang động tầng giữa',
-    targetLabel: 'Hạ Cóc lục, Muỗi rừng hoặc Ốc đá tại Hang Khói Mù',
+    targetLabel: 'Hạ Cóc lục, Chuồn chuồn xanh hoặc Ốc đá tại Hang Khói Mù',
     locationHint: 'Hang Khói Mù',
     mobTemplateIds: [12, 8, 15],
     questType: 'mob',
@@ -1311,7 +1311,7 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
     id: 76,
     chapter: 8,
     name: 'Thủy quái suối ngầm',
-    targetLabel: 'Hạ Piranha, Piranha đỏ hoặc Quỷ 1 chân tại Động Thủy Thạch',
+    targetLabel: 'Hạ Piranha, Bộ xương hoặc Quỷ 1 chân tại Động Thủy Thạch',
     locationHint: 'Động Thủy Thạch',
     mobTemplateIds: [16, 21, 9],
     questType: 'mob',
@@ -1351,7 +1351,7 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
     id: 79,
     chapter: 8,
     name: 'Phá vây Hầm Ngục Tối Cổ',
-    targetLabel: 'Hạ Kiếm quỷ, Bọ nón cối hoặc Chuột đồng',
+    targetLabel: 'Hạ Ninja hắc ám, Bọ gai hoặc Xác ướp 1 mắt',
     locationHint: 'Hầm Ngục Tối Cổ',
     mobTemplateIds: [17, 18, 22],
     questType: 'mob',
@@ -1442,10 +1442,10 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 85,
     chapter: 9,
-    name: 'Boss Hang Băng Tuyết Quỷ Kiếm',
-    targetLabel: 'Đánh bại Đại Boss Kiếm Quỷ Băng Giá (Lv.65) tại khu Boss riêng',
-    locationHint: 'Hang Băng Tuyết Quỷ Kiếm (Bản đồ Thế giới)',
-    storyText: 'Kiếm Quỷ Băng Giá ẩn cư trong mật thất băng — hạ gục hắn để nhận Kim Quang Cựu Binh!',
+    name: 'Boss Hang Băng Ninja Hắc Ám',
+    targetLabel: 'Đánh bại Đại Boss Ninja Hắc Ám (Lv.65) tại khu Boss riêng',
+    locationHint: 'Hang Băng Ninja Hắc Ám (Bản đồ Thế giới)',
+    storyText: 'Ninja Hắc Ám ẩn cư trong mật thất băng — hạ gục hắn để nhận Kim Quang Cựu Binh!',
     mobTemplateIds: [17],
     questType: 'mob',
     requiredCount: 1,
@@ -1457,7 +1457,7 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
     id: 86,
     chapter: 9,
     name: 'Đỉnh Tuyết Okama',
-    targetLabel: 'Hạ Chuồn chuồn, Sâu xanh hoặc Kiếm quỷ tại Đỉnh Tuyết Okama',
+    targetLabel: 'Hạ Chuồn chuồn, Cua đỏ hoặc Ninja hắc ám tại Đỉnh Tuyết Okama',
     locationHint: 'Đỉnh Tuyết Okama (Lv.69-71)',
     mobTemplateIds: [19, 20, 17],
     questType: 'mob',
@@ -1470,7 +1470,7 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
     id: 87,
     chapter: 9,
     name: 'Động Băng Tinh Tuyền',
-    targetLabel: 'Hạ Piranha đỏ, Quỷ 1 chân hoặc Chuột đồng tại Động Băng Tinh Tuyền',
+    targetLabel: 'Hạ Bộ xương, Quỷ 1 chân hoặc Xác ướp 1 mắt tại Động Băng Tinh Tuyền',
     locationHint: 'Động Băng Tinh Tuyền (Lv.72-74)',
     mobTemplateIds: [21, 9, 22],
     questType: 'mob',
@@ -1549,9 +1549,9 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 92,
     chapter: 10,
-    name: 'Thách đấu Boss Sơn Tinh',
-    targetLabel: 'Đánh bại Boss Sơn Tinh (Lv.50)',
-    locationHint: 'Khu Sơn Tinh (Bản đồ Thế giới)',
+    name: 'Thách đấu Boss Bọ Cạp Vương',
+    targetLabel: 'Đánh bại Boss Bọ Cạp Vương (Lv.50)',
+    locationHint: 'Khu Bọ Cạp Vương (Bản đồ Thế giới)',
     mobTemplateIds: [166],
     questType: 'mob',
     requiredCount: 1,
@@ -1562,9 +1562,9 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 93,
     chapter: 10,
-    name: 'Thách đấu Boss Thủy Tinh',
-    targetLabel: 'Đánh bại Boss Thủy Tinh (Lv.55)',
-    locationHint: 'Khu Thủy Tinh (Bản đồ Thế giới)',
+    name: 'Thách đấu Boss Ốc Sên Chúa',
+    targetLabel: 'Đánh bại Boss Ốc Sên Chúa (Lv.55)',
+    locationHint: 'Khu Ốc Sên Chúa (Bản đồ Thế giới)',
     mobTemplateIds: [167],
     questType: 'mob',
     requiredCount: 1,
@@ -1589,9 +1589,9 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 95,
     chapter: 10,
-    name: 'Chinh phục Tử Lôi Diệu Thiên Long',
-    targetLabel: 'Đánh bại Đại Boss Tử Lôi Diệu Thiên Long (Lv.75)',
-    locationHint: 'Khu Tử Lôi Diệu Thiên Long (Bản đồ Thế giới)',
+    name: 'Chinh phục Heo Rừng Chúa',
+    targetLabel: 'Đánh bại Đại Boss Heo Rừng Chúa (Lv.75)',
+    locationHint: 'Khu Heo Rừng Chúa (Bản đồ Thế giới)',
     mobTemplateIds: [140],
     questType: 'mob',
     requiredCount: 1,
@@ -1602,9 +1602,9 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 96,
     chapter: 10,
-    name: 'Chinh phục Hỏa Kỳ Lân',
-    targetLabel: 'Đánh bại Đại Boss Hỏa Kỳ Lân (Lv.85)',
-    locationHint: 'Khu Hỏa Kỳ Lân (Bản đồ Thế giới)',
+    name: 'Chinh phục Bọ Chúa Địa Ngục',
+    targetLabel: 'Đánh bại Đại Boss Bọ Chúa Địa Ngục (Lv.85)',
+    locationHint: 'Khu Bọ Chúa Địa Ngục (Bản đồ Thế giới)',
     mobTemplateIds: [141],
     questType: 'mob',
     requiredCount: 1,
@@ -1615,10 +1615,10 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 97,
     chapter: 10,
-    name: 'Đỉnh Tuyết Băng Ma Vương',
-    targetLabel: 'Đánh bại Đại Boss Băng Ma Quỷ Vương (Lv.92)',
-    locationHint: 'Đỉnh Tuyết Băng Ma Vương (Bản đồ Thế giới)',
-    storyText: 'Ma vương đỉnh tuyết canh giữ cửa ải cuối trước khi đối đầu Tướng Giặc Lv.100!',
+    name: 'Đỉnh Tuyết Ma Dù Chúa',
+    targetLabel: 'Đánh bại Đại Boss Ma Dù Chúa (Lv.92)',
+    locationHint: 'Đỉnh Tuyết Ma Dù Chúa (Bản đồ Thế giới)',
+    storyText: 'Ma vương đỉnh tuyết canh giữ cửa ải cuối trước khi đối đầu Xà Vương Tím Lv.100!',
     mobTemplateIds: [219],
     questType: 'mob',
     requiredCount: 1,
@@ -1632,7 +1632,7 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
     name: 'Chúc phúc tối thượng',
     targetLabel: 'Gặp Cô Toyotomi nhận Đá cấp 8 & Nấm linh chi trước trận cuối',
     locationHint: 'Trường Hirosaki',
-    storyText: 'Cô Toyotomi chúc phúc toàn lực cho học trò ưu tú bước vào trận quyết chiến Tướng Giặc Lv.100.',
+    storyText: 'Cô Toyotomi chúc phúc toàn lực cho học trò ưu tú bước vào trận quyết chiến Xà Vương Tím Lv.100.',
     mobTemplateIds: [],
     questType: 'talk_npc',
     targetNpcId: 9,
@@ -1653,10 +1653,10 @@ const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   {
     id: 99,
     chapter: 10,
-    name: 'Quyết chiến Tướng Giặc Lv.100',
-    targetLabel: 'Đánh bại Đại Boss Tướng Giặc (Lv.100)',
-    locationHint: 'Khu Tướng Giặc (Bản đồ Thế giới)',
-    storyText: 'Chương cuối huyền thoại — hạ gục Tướng Giặc Lv.100 để thức tỉnh Tóc Đỏ Huyết Quang tối thượng!',
+    name: 'Quyết chiến Xà Vương Tím Lv.100',
+    targetLabel: 'Đánh bại Đại Boss Xà Vương Tím (Lv.100)',
+    locationHint: 'Khu Xà Vương Tím (Bản đồ Thế giới)',
+    storyText: 'Chương cuối huyền thoại — hạ gục Xà Vương Tím Lv.100 để thức tỉnh Tóc Đỏ Huyết Quang tối thượng!',
     mobTemplateIds: [218],
     questType: 'mob',
     requiredCount: 1,
@@ -1825,3 +1825,70 @@ export function doesMobMatchQuest(quest: QuestDef, mobTemplateId: number, mobLev
   }
   return quest.mobTemplateIds.includes(mobTemplateId);
 }
+
+// ==================== NHIỆM VỤ ẨN: BÍ MẬT XE MOTO ====================
+export const HIDDEN_MOTO_RUMOR_FLAG = -100;
+export const HIDDEN_MOTO_ACTIVE_FLAG = -101;
+export const HIDDEN_MOTO_DONE_FLAG = -103;
+export const HIDDEN_MOTO_PROGRESS_BASE = -1100;
+export const HIDDEN_MOTO_TARGET = 15;
+export const HIDDEN_MOTO_UNLOCK_LEVEL = 15;
+
+export type HiddenMotoStage = 'locked' | 'active' | 'ready' | 'completed';
+
+export interface HiddenMotoState {
+  hasRumor: boolean;
+  stage: HiddenMotoStage;
+  progress: number;
+  target: number;
+}
+
+export const HIDDEN_MOTO_QUEST = {
+  id: HIDDEN_MOTO_ACTIVE_FLAG,
+  name: 'Bí Mật Chiến Mã Thép',
+  targetLabel: 'Hạ quái Lv.15+ thu thập Lõi Động Cơ Cổ',
+  locationHint: 'Rừng Mishima, Nghĩa địa Izuko, Hang Đá hoặc vùng Lv.15+',
+  storyText:
+    'Bản vẽ cổ của Thợ rèn Kenshinto cần 15 Lõi Động Cơ Cổ từ quái vật cấp 15 trở lên để chế tạo chiếc Xe Moto Hỏa Ảnh độc nhất.',
+  npcId: 6,
+  npcName: 'Kenshinto',
+  npcMapId: 10,
+  target: HIDDEN_MOTO_TARGET,
+  rewardYen: 25000,
+  rewardExp: 30000,
+  rewardItemName: 'Xe Moto Hỏa Ảnh',
+} as const;
+
+export function getHiddenMotoState(completedIds: readonly number[]): HiddenMotoState {
+  const hasRumor = completedIds.includes(HIDDEN_MOTO_RUMOR_FLAG);
+  const completed = completedIds.includes(HIDDEN_MOTO_DONE_FLAG);
+  const active = completedIds.includes(HIDDEN_MOTO_ACTIVE_FLAG);
+  let progress = 0;
+  for (const id of completedIds) {
+    if (id <= HIDDEN_MOTO_PROGRESS_BASE && id >= HIDDEN_MOTO_PROGRESS_BASE - 99) {
+      progress = Math.max(progress, Math.min(HIDDEN_MOTO_TARGET, HIDDEN_MOTO_PROGRESS_BASE - id));
+    }
+  }
+  if (completed) {
+    return { hasRumor: true, stage: 'completed', progress: HIDDEN_MOTO_TARGET, target: HIDDEN_MOTO_TARGET };
+  }
+  if (active) {
+    return {
+      hasRumor: true,
+      stage: progress >= HIDDEN_MOTO_TARGET ? 'ready' : 'active',
+      progress,
+      target: HIDDEN_MOTO_TARGET,
+    };
+  }
+  return { hasRumor, stage: 'locked', progress: 0, target: HIDDEN_MOTO_TARGET };
+}
+
+export function setHiddenMotoProgressInIds(completedIds: number[], progress: number): number[] {
+  const clamped = Math.max(0, Math.min(HIDDEN_MOTO_TARGET, Math.floor(progress)));
+  const cleaned = completedIds.filter(
+    (id) => !(id <= HIDDEN_MOTO_PROGRESS_BASE && id >= HIDDEN_MOTO_PROGRESS_BASE - 99),
+  );
+  cleaned.push(HIDDEN_MOTO_PROGRESS_BASE - clamped);
+  return cleaned;
+}
+

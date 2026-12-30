@@ -8,8 +8,9 @@ import {
   type PlayerTaskState,
   type PublicPlayerState,
 } from '../../shared/types.ts';
-import { getActiveQuestDef, isQuestNpcMatch } from '../../shared/tasks.ts';
+import { getActiveQuestDef, getHiddenMotoState, isQuestNpcMatch } from '../../shared/tasks.ts';
 import { getRarityMeta, isEquippableItemType } from '../../shared/rarity.ts';
+import { VOID_BOSS_BY_MAP_ID } from '../../shared/events.ts';
 import {
   getBgLayer,
   getClassColor,
@@ -107,22 +108,22 @@ function shouldFlipMobSprite(templateId: number, dir: number): boolean {
 // Keeping hurt frames strictly out of normal walk/patrol cycling prevents untouched mobs from looking hit.
 function getMobWalkFrames(templateId: number, frames: string[]): string[] {
   if (frames.length <= 1) return frames;
-  if (templateId === 14) return frames.slice(0, 2); // Bướm lửa: 2 flying frames
+  if (templateId === 14) return frames.slice(0, 2); // Ong lửa: 2 flying frames
   if (templateId === 15) {
-    // Ốc đá: s0 & s2 are the creature; s1 & s3 are waterfall strips
+    // Ốc đá: s0 & s2 are walk/idle poses; s1 & s3 are the hurt pose
     return frames.length >= 3 ? [frames[0], frames[2]] : [frames[0]];
   }
   if (templateId === 16) {
-    // Piranha: m1002 (idx 2) is calm horizontal swim (1 & 3 are vertical jump poses, 0 is bite/hurt)
-    return frames[2] ? [frames[2]] : [frames[0]];
+    // Piranha: m1000 (open mouth) & m1001 (closed mouth) are horizontal swim; m1002 dives head-down, m1003 leaps upright
+    return frames.slice(0, 2);
   }
   if (templateId === 140) {
-    // Tử Lôi Diệu Thiên Long: b00, b01, b02 are soaring dragon poses; b03 is hurt/coil
+    // Heo Rừng Chúa: b00, b01, b02 are walk/charge poses; b03 is hurt
     return frames.slice(0, 3);
   }
   if (templateId === 141) {
-    // Hỏa Kỳ Lân: idx 0, 1, 2 are walk/run; idx 3 is hurt
-    return frames.slice(0, 3);
+    // Bọ Chúa Địa Ngục: b20 & b21 are complete body frames (b22 & b23 are detached claw strips)
+    return frames.slice(0, 2);
   }
   // Standard NSO layout: idx 0 & 1 are walk/idle, idx 2 is hurt, idx 3 (if any) is attack lunge
   return frames.slice(0, Math.min(2, frames.length));
@@ -131,10 +132,19 @@ function getMobWalkFrames(templateId: number, frames: string[]): string[] {
 function getMobHurtFrame(templateId: number, frames: string[]): string | null {
   if (frames.length <= 1) return frames[0] ?? null;
   if (templateId === 14) return frames[0];
-  if (templateId === 15) return frames[0];
+  if (templateId === 15) return frames[1] ?? frames[0];
   if (templateId === 16) return frames[0];
-  if (templateId === 140 || templateId === 141) return frames[3] ?? frames[0];
+  if (templateId === 140) return frames[3] ?? frames[0];
+  if (templateId === 141) return frames[0];
   return frames[2] ?? frames[0];
+}
+
+// Verified crisp attack lunge / strike poses (skipping split/hurt/vertical frames on 11, 15, 18, 140, 141)
+const MOB_HAS_STRIKE_FRAME_3 = new Set([7, 8, 9, 17, 19, 20, 21, 22, 219]);
+function getMobAttackFrame(templateId: number, frames: string[]): string | null {
+  if (templateId === 16) return frames[0] ?? null; // Piranha wide-open bite
+  if (MOB_HAS_STRIKE_FRAME_3.has(templateId) && frames[3]) return frames[3];
+  return null;
 }
 
 interface MobVisualState {
@@ -148,35 +158,78 @@ interface MobVisualState {
 let mobVisualMapId = -1;
 const mobVisuals = new Map<string, MobVisualState>();
 
-// Exact sky tints matching unity/StaticObj.cs (SKYCOLOR) + thematic cavern/sunset palettes
-const SKY_BY_BG: Record<number, [string, string]> = {
-  0: ['#5ab2ef', '#bde3fa'], // Làng Tone / Trường Hirosaki
-  1: ['#c2410c', '#fed7aa'], // Hoàng hôn Hang Đá / Đầm Lầy
-  3: ['#28c7f7', '#a8dcfa'], // Vách Ichidai
-  4: ['#31c7f7', '#d0f2de'], // Haruna
-  5: ['#1e293b', '#475569'], // Rừng Sương Mù
-  6: ['#090b10', '#161b26'], // Hang Động Ngầm / Hang Băng
-  7: ['#537895', '#b8d3e8'], // Vùng Tuyết Sơn / Ookaza
+// Rich multi-stop sky palettes matching unity/StaticObj.cs + scenic atmosphere per zone
+const SKY_STOPS_BY_BG: Record<number, [string, string, string]> = {
+  0: ['#3b93dc', '#7ec7f5', '#dcf2ff'], // Làng Tone / Trường Hirosaki (crisp morning sky)
+  1: ['#2e0b12', '#8f291c', '#ef8c42'], // Đầm Lầy Huyết Ảnh (blood-crimson dusk)
+  3: ['#0b67a8', '#3ba5dc', '#c3e9fc'], // Thung Lũng Kuro / Vách Ichidai (highland frontier azure)
+  4: ['#11a8d6', '#67d8e8', '#d7f7e6'], // Haruna (fresh jade-cyan)
+  5: ['#0a1220', '#1c2f47', '#49637e'], // Rừng Sương Mù (cool twilight mist)
+  6: ['#110e10', '#1e1918', '#2d2420'], // Hang Đá / Cổ Mộ (warm charcoal-umber cavern)
+  7: ['#1b426a', '#538db9', '#d6eefc'], // Vùng Tuyết Sơn / Ookaza (alpine winter sky)
 };
 
-let cavePatternCtx: CanvasRenderingContext2D | null = null;
-const cavePatternCache = new Map<string, CanvasPattern | null>();
+function tileHash(tx: number, ty: number, salt = 0): number {
+  let n = Math.imul(tx, 374761393) + Math.imul(ty, 668265263) + Math.imul(salt, 1442695041);
+  n = (n ^ (n >>> 13)) >>> 0;
+  n = Math.imul(n, 1274126177) >>> 0;
+  return ((n ^ (n >>> 16)) >>> 0) / 4294967295;
+}
 
-function getCachedCavePattern(
-  ctx: CanvasRenderingContext2D,
-  img: HTMLImageElement,
-  key: string,
-): CanvasPattern | null {
-  if (cavePatternCtx !== ctx) {
-    cavePatternCtx = ctx;
-    cavePatternCache.clear();
+function isWalkableCavePath(map: MapTemplate, tx: number, ty: number): boolean {
+  if (ty < 0 || ty >= map.tmh - 1) return false;
+  const f = map.types[ty * map.tmw + tx] ?? 0;
+  if ((f & TILE_FLAGS.T_TOP) === 0 || (f & TILE_FLAGS.T_BRIDGE) !== 0) return false;
+  const af = ty > 0 ? map.types[(ty - 1) * map.tmw + tx] ?? 0 : 0;
+  // Exclude bedrock/side border blocks that carry T_TOP underneath solid walls
+  if ((f & TILE_FLAGS.T_LEFT) !== 0 && (f & TILE_FLAGS.T_RIGHT) !== 0 && (af & TILE_FLAGS.T_SOLIDGROUND) !== 0) {
+    return false;
   }
-  if (cavePatternCache.has(key)) {
-    return cavePatternCache.get(key) ?? null;
+  // Exclude vertically stacked duplicate floor rows (0px gap), solid wall blocks above, and water above
+  if (
+    (af &
+      (TILE_FLAGS.T_TOP |
+        TILE_FLAGS.T_BRIDGE |
+        TILE_FLAGS.T_LEFT |
+        TILE_FLAGS.T_RIGHT |
+        TILE_FLAGS.T_WATERFLOW |
+        TILE_FLAGS.T_WATERFALL |
+        TILE_FLAGS.T_TOPFALL)) !==
+    0
+  ) {
+    return false;
   }
-  const pat = ctx.createPattern(img, 'repeat');
-  cavePatternCache.set(key, pat);
-  return pat;
+  return true;
+}
+
+function isCaveTunnelBackdrop(map: MapTemplate, tx: number, ty: number): boolean {
+  if (ty < 0 || ty >= map.tmh - 1) return false;
+  const f = map.types[ty * map.tmw + tx] ?? 0;
+  if ((f & TILE_FLAGS.T_SOLIDGROUND) === 0) return false;
+  if (
+    (f &
+      (TILE_FLAGS.T_LEFT |
+        TILE_FLAGS.T_RIGHT |
+        TILE_FLAGS.T_TOP |
+        TILE_FLAGS.T_BRIDGE |
+        TILE_FLAGS.T_WATERFLOW |
+        TILE_FLAGS.T_WATERFALL |
+        TILE_FLAGS.T_TOPFALL)) !==
+    0
+  ) {
+    return false;
+  }
+  // Scan downward 1..4 rows: if a lower-tier walkable cave path exists before hitting a blocking wall or bottom bedrock, this cell is open tunnel air
+  for (let dy = 1; dy <= 4; dy++) {
+    const ny = ty + dy;
+    if (ny >= map.tmh - 1) break;
+    if (isWalkableCavePath(map, tx, ny)) return true;
+    const bf = map.types[ny * map.tmw + tx] ?? 0;
+    if ((bf & (TILE_FLAGS.T_LEFT | TILE_FLAGS.T_RIGHT)) !== 0 && (bf & TILE_FLAGS.T_TOP) === 0) {
+      break;
+    }
+  }
+  return false;
 }
 
 // Authentic layered parallax drawing based on unity/GameCanvas.cs paintBGGameScr
@@ -187,55 +240,128 @@ function drawParallaxBackground(
   bgID: number,
   camX: number,
   zoom: number,
+  time: number,
   zoneTheme?: 'cave' | 'snow' | 'ice_cave',
 ): void {
   const sky =
     zoneTheme === 'ice_cave'
-      ? ['#07131f', '#0f273c']
-      : SKY_BY_BG[bgID] ?? SKY_BY_BG[0];
+      ? ['#051221', '#0c2740', '#163f62']
+      : SKY_STOPS_BY_BG[bgID] ?? SKY_STOPS_BY_BG[0];
   const grad = ctx.createLinearGradient(0, 0, 0, viewH);
   grad.addColorStop(0, sky[0]);
-  grad.addColorStop(1, sky[1]);
+  grad.addColorStop(0.56, sky[1]);
+  grad.addColorStop(1, sky[2]);
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, viewW, viewH);
 
   // Authentic NSO background PNGs are x4 retina; convert to world-zoomed pixel size cleanly
   const bgScale = zoom / 4;
 
-  // Cave & Ice Cave maps tile the official stone wall textures (bg34, bg04) with cached patterns for crisp 60fps rendering
+  // Seamless layered Cavern & Ice Cavern parallax clearly recessed behind foreground walls & walkable stone paths
   if (bgID === 6) {
+    const isIceCave = zoneTheme === 'ice_cave';
     ctx.save();
-    ctx.imageSmoothingEnabled = false;
-    const caveSpecs = [
-      { layer: 3, speed: 0.14, alpha: 0.55 },
-      { layer: 0, speed: 0.3, alpha: 0.42 },
-    ];
-    for (const spec of caveSpecs) {
-      const img = getBgLayer(6, spec.layer);
-      if (!img) continue;
-      const pattern = getCachedCavePattern(ctx, img, `${bgID}_${spec.layer}`);
-      if (!pattern) continue;
-      const patScale = Math.max(0.5, bgScale * 1.35);
-      const tileW = Math.max(48, img.naturalWidth * patScale);
-      const scrollX = ((camX * zoom * spec.speed) % tileW + tileW) % tileW;
-      ctx.save();
-      ctx.globalAlpha = spec.alpha;
-      ctx.translate(-scrollX, 0);
-      ctx.scale(patScale, patScale);
-      ctx.fillStyle = pattern;
-      ctx.fillRect(0, 0, (viewW + scrollX + tileW) / patScale, viewH / patScale);
-      ctx.restore();
+
+    // 1) Far cavern rock ridges & subterranean ceiling vaults (soft, misty, low-contrast so foreground walls pop)
+    const farScroll = camX * zoom * 0.06;
+    ctx.fillStyle = isIceCave ? '#071c30' : '#1b161b';
+    ctx.beginPath();
+    ctx.moveTo(-20, 0);
+    for (let sx = -20; sx <= viewW + 40; sx += 28) {
+      const wx = sx + farScroll;
+      const topH = viewH * 0.20 + Math.sin(wx * 0.009) * 18 + Math.cos(wx * 0.023) * 10;
+      ctx.lineTo(sx, topH);
     }
-    // Soft blue cavern tint for ice caves, deep warm shadow vignette for stone caves
+    ctx.lineTo(viewW + 40, 0);
+    ctx.closePath();
+    ctx.fill();
+
+    // Soft subterranean ambient strata bands across far chasm
+    ctx.strokeStyle = isIceCave ? 'rgba(125, 211, 252, 0.06)' : 'rgba(214, 192, 168, 0.05)';
+    ctx.lineWidth = 2;
+    for (let s = 0; s < 4; s++) {
+      const syBase = viewH * (0.28 + s * 0.15);
+      ctx.beginPath();
+      for (let sx = -20; sx <= viewW + 40; sx += 36) {
+        const wx = sx + farScroll * 1.1;
+        const y = syBase + Math.sin(wx * 0.006 + s * 1.9) * 8;
+        if (sx === -20) ctx.moveTo(sx, y);
+        else ctx.lineTo(sx, y);
+      }
+      ctx.stroke();
+    }
+
+    // 2) Wide misty mid-depth cavern arches
+    const archPeriod = 360;
+    const archScroll = camX * zoom * 0.13;
+    const firstArch = Math.floor(archScroll / archPeriod) - 1;
+    const archCount = Math.ceil(viewW / archPeriod) + 3;
+    ctx.fillStyle = isIceCave ? 'rgba(10, 36, 62, 0.36)' : 'rgba(32, 26, 30, 0.36)';
+    for (let a = 0; a < archCount; a++) {
+      const idx = firstArch + a;
+      const ax = idx * archPeriod - archScroll;
+      const span = archPeriod * 0.74;
+      ctx.beginPath();
+      ctx.moveTo(ax - 12, 0);
+      ctx.lineTo(ax + span + 12, 0);
+      ctx.lineTo(ax + span + 12, viewH * 0.34);
+      ctx.quadraticCurveTo(ax + span * 0.5, viewH * 0.06, ax - 12, viewH * 0.34);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 3) Soft distant background pillars (low opacity so never mistaken for solid foreground walls)
+    const pillarPeriod = 260;
+    const midScroll = camX * zoom * 0.18;
+    const firstPillar = Math.floor(midScroll / pillarPeriod) - 1;
+    const pillarCount = Math.ceil(viewW / pillarPeriod) + 3;
+    for (let p = 0; p < pillarCount; p++) {
+      const idx = firstPillar + p;
+      const px = idx * pillarPeriod + ((Math.abs(idx * 43) % 48) - 24) - midScroll;
+      const pw = 30 + (Math.abs(idx * 19) % 22);
+
+      ctx.fillStyle = isIceCave ? 'rgba(12, 42, 72, 0.34)' : 'rgba(36, 29, 32, 0.34)';
+      ctx.beginPath();
+      ctx.moveTo(px - pw * 0.72, 0);
+      ctx.lineTo(px + pw * 0.72, 0);
+      ctx.quadraticCurveTo(px + pw * 0.36, viewH * 0.5, px + pw * 0.78, viewH);
+      ctx.lineTo(px - pw * 0.78, viewH);
+      ctx.quadraticCurveTo(px - pw * 0.36, viewH * 0.5, px - pw * 0.72, 0);
+      ctx.closePath();
+      ctx.fill();
+
+      // Distant torch/crystal ambient pool
+      if (Math.abs(idx) % 2 === 0) {
+        const gy = viewH * (0.42 + (Math.abs(idx * 7) % 3) * 0.10);
+        const pulse = 0.86 + 0.14 * Math.sin(time * 0.0024 + idx * 1.7);
+        const glowR = 72 * pulse;
+        const gg = ctx.createRadialGradient(px, gy, 2, px, gy, glowR);
+        if (isIceCave) {
+          gg.addColorStop(0, 'rgba(56, 189, 248, 0.22)');
+          gg.addColorStop(0.5, 'rgba(14, 165, 233, 0.08)');
+          gg.addColorStop(1, 'rgba(6, 24, 44, 0)');
+        } else {
+          gg.addColorStop(0, 'rgba(245, 158, 11, 0.18)');
+          gg.addColorStop(0.5, 'rgba(180, 83, 9, 0.07)');
+          gg.addColorStop(1, 'rgba(20, 14, 12, 0)');
+        }
+        ctx.fillStyle = gg;
+        ctx.beginPath();
+        ctx.arc(px, gy, glowR, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+
+    // 4) Soft luminous cavern depth mist so open walkable air clearly separates from dark foreground walls
     const cavOverlay = ctx.createLinearGradient(0, 0, 0, viewH);
-    if (zoneTheme === 'ice_cave') {
-      cavOverlay.addColorStop(0, 'rgba(6, 24, 44, 0.58)');
-      cavOverlay.addColorStop(0.5, 'rgba(12, 42, 68, 0.35)');
-      cavOverlay.addColorStop(1, 'rgba(5, 16, 30, 0.65)');
+    if (isIceCave) {
+      cavOverlay.addColorStop(0, 'rgba(6, 22, 42, 0.42)');
+      cavOverlay.addColorStop(0.5, 'rgba(22, 68, 108, 0.20)');
+      cavOverlay.addColorStop(1, 'rgba(7, 24, 44, 0.48)');
     } else {
-      cavOverlay.addColorStop(0, 'rgba(8, 8, 12, 0.62)');
-      cavOverlay.addColorStop(0.5, 'rgba(14, 14, 20, 0.32)');
-      cavOverlay.addColorStop(1, 'rgba(8, 8, 12, 0.66)');
+      cavOverlay.addColorStop(0, 'rgba(18, 14, 20, 0.42)');
+      cavOverlay.addColorStop(0.5, 'rgba(48, 38, 44, 0.20)');
+      cavOverlay.addColorStop(1, 'rgba(16, 12, 14, 0.48)');
     }
     ctx.fillStyle = cavOverlay;
     ctx.fillRect(0, 0, viewW, viewH);
@@ -243,7 +369,502 @@ function drawParallaxBackground(
     return;
   }
 
+  // Celestial sun / moon disc & soft atmospheric corona for outdoor maps
+  const isNightMist = bgID === 5;
+  const isSunset = bgID === 1;
+  const isSnow = bgID === 7 || zoneTheme === 'snow';
+  const celX = viewW * (isSunset ? 0.72 : 0.78) - ((camX * zoom * 0.015) % (viewW * 0.25));
+  const celY = viewH * (isSunset ? 0.28 : 0.19);
+  const celR = Math.max(16, Math.min(34, viewH * 0.055));
+
+  ctx.save();
+  const coronaR = celR * (isSunset ? 5.2 : 4.2);
+  const corona = ctx.createRadialGradient(celX, celY, celR * 0.4, celX, celY, coronaR);
+  if (isNightMist) {
+    corona.addColorStop(0, 'rgba(226, 232, 240, 0.42)');
+    corona.addColorStop(0.35, 'rgba(148, 163, 184, 0.16)');
+    corona.addColorStop(1, 'rgba(148, 163, 184, 0)');
+  } else if (isSunset) {
+    corona.addColorStop(0, 'rgba(255, 237, 179, 0.62)');
+    corona.addColorStop(0.35, 'rgba(251, 146, 60, 0.28)');
+    corona.addColorStop(1, 'rgba(249, 115, 22, 0)');
+  } else if (isSnow) {
+    corona.addColorStop(0, 'rgba(240, 249, 255, 0.56)');
+    corona.addColorStop(0.4, 'rgba(186, 230, 253, 0.2)');
+    corona.addColorStop(1, 'rgba(186, 230, 253, 0)');
+  } else {
+    corona.addColorStop(0, 'rgba(255, 251, 224, 0.56)');
+    corona.addColorStop(0.38, 'rgba(254, 240, 138, 0.18)');
+    corona.addColorStop(1, 'rgba(254, 240, 138, 0)');
+  }
+  ctx.fillStyle = corona;
+  ctx.beginPath();
+  ctx.arc(celX, celY, coronaR, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.fillStyle = isNightMist ? '#e2e8f0' : isSunset ? '#fef3c7' : isSnow ? '#f0f9ff' : '#fffdf0';
+  ctx.beginPath();
+  ctx.arc(celX, celY, celR * (isNightMist ? 0.72 : 0.78), 0, Math.PI * 2);
+  ctx.fill();
+
+  // Gentle drifting stylized cloud bands in the upper sky
+  const cloudCount = 5;
+  const cloudTint = isNightMist
+    ? 'rgba(186, 204, 224, 0.14)'
+    : isSunset
+      ? 'rgba(255, 214, 165, 0.28)'
+      : isSnow
+        ? 'rgba(240, 249, 255, 0.26)'
+        : 'rgba(255, 255, 255, 0.34)';
+  ctx.fillStyle = cloudTint;
+  const wrapW = viewW + 260;
+  for (let i = 0; i < cloudCount; i++) {
+    const cw = 90 + (i % 3) * 44;
+    const ch = 16 + (i % 2) * 8;
+    const speed = 0.008 + (i % 3) * 0.004;
+    const rawCx = (i * (wrapW / cloudCount) + time * speed - camX * zoom * 0.03) % wrapW;
+    const cx = (rawCx + wrapW) % wrapW - 130;
+    const cy = viewH * (0.1 + (i % 3) * 0.085);
+    ctx.beginPath();
+    ctx.ellipse(cx, cy, cw * 0.5, ch * 0.55, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx - cw * 0.24, cy + 3, cw * 0.3, ch * 0.42, 0, 0, Math.PI * 2);
+    ctx.ellipse(cx + cw * 0.26, cy + 2, cw * 0.32, ch * 0.44, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+  ctx.restore();
+
+  // Dedicated Alpine Snow Parallax for bgID === 7 / snow theme (replaces muddy opaque bg06/bg16 bars)
+  if (isSnow) {
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    // 1) Far majestic snow mountain peaks (bg35.png) scaled cleanly with alternating mirror to avoid hard seam cuts
+    const mountainImg = getBgLayer(7, 3);
+    if (mountainImg) {
+      const mScale = Math.max(bgScale * 2.15, (viewH * 0.52) / Math.max(1, mountainImg.naturalHeight));
+      const dw = Math.max(120, Math.round(mountainImg.naturalWidth * mScale));
+      const dh = Math.max(80, Math.round(mountainImg.naturalHeight * mScale));
+      const y = Math.floor(viewH * 0.80 - dh);
+      const scroll = Math.floor(camX * zoom * 0.0625);
+      const firstTile = Math.floor(scroll / dw) - 1;
+      const count = Math.ceil(viewW / dw) + 3;
+      for (let t = 0; t < count; t++) {
+        const idx = firstTile + t;
+        const drawX = Math.floor(idx * dw - scroll);
+        ctx.save();
+        if (((idx % 2) + 2) % 2 === 1) {
+          ctx.translate(drawX + dw, y);
+          ctx.scale(-1, 1);
+          ctx.drawImage(mountainImg, 0, 0, dw + 1, dh + 1);
+        } else {
+          ctx.drawImage(mountainImg, drawX, y, dw + 1, dh + 1);
+        }
+        ctx.restore();
+      }
+      // Soft icy horizon blend at the base of the mountain range
+      const mHaze = ctx.createLinearGradient(0, y + dh * 0.45, 0, viewH * 0.84);
+      mHaze.addColorStop(0, 'rgba(214, 238, 252, 0)');
+      mHaze.addColorStop(1, 'rgba(214, 238, 252, 0.58)');
+      ctx.fillStyle = mHaze;
+      ctx.fillRect(0, y + dh * 0.45, viewW, viewH * 0.84 - (y + dh * 0.45));
+    }
+
+    // 2) Mid-distance rolling snowy ridges & frosted evergreen pine trees
+    const ridgeY = viewH * 0.68;
+    const ridgeScroll = camX * zoom * 0.14;
+    ctx.fillStyle = '#7ea3c4';
+    ctx.beginPath();
+    ctx.moveTo(-20, viewH);
+    for (let sx = -20; sx <= viewW + 40; sx += 24) {
+      const wx = sx + ridgeScroll;
+      const hOff = Math.sin(wx * 0.0085) * 18 + Math.cos(wx * 0.021) * 9;
+      ctx.lineTo(sx, ridgeY + hOff);
+    }
+    ctx.lineTo(viewW + 40, viewH);
+    ctx.closePath();
+    ctx.fill();
+
+    // Snow crust highlight along mid ridge + scattered alpine pines
+    ctx.strokeStyle = 'rgba(236, 247, 255, 0.85)';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    for (let sx = -20; sx <= viewW + 40; sx += 24) {
+      const wx = sx + ridgeScroll;
+      const hOff = Math.sin(wx * 0.0085) * 18 + Math.cos(wx * 0.021) * 9;
+      if (sx === -20) ctx.moveTo(sx, ridgeY + hOff + 1);
+      else ctx.lineTo(sx, ridgeY + hOff + 1);
+    }
+    ctx.stroke();
+
+    const pinePeriod = 76;
+    const firstPine = Math.floor(ridgeScroll / pinePeriod) - 1;
+    const pineCount = Math.ceil(viewW / pinePeriod) + 3;
+    for (let p = 0; p < pineCount; p++) {
+      const idx = firstPine + p;
+      const jitter = ((Math.abs(idx * 37) % 28) - 14);
+      const px = idx * pinePeriod + jitter - ridgeScroll;
+      const wx = idx * pinePeriod + jitter;
+      const basePy = ridgeY + Math.sin(wx * 0.0085) * 18 + Math.cos(wx * 0.021) * 9 + 4;
+      const ph = 20 + (Math.abs(idx * 17) % 14);
+      const pw = ph * 0.52;
+      // Frosted pine body
+      ctx.fillStyle = '#4e718f';
+      ctx.beginPath();
+      ctx.moveTo(px, basePy - ph);
+      ctx.lineTo(px + pw * 0.5, basePy);
+      ctx.lineTo(px - pw * 0.5, basePy);
+      ctx.closePath();
+      ctx.fill();
+      // Crisp snow cap on upper pine branches
+      ctx.fillStyle = '#e5f3ff';
+      ctx.beginPath();
+      ctx.moveTo(px, basePy - ph);
+      ctx.lineTo(px + pw * 0.32, basePy - ph * 0.42);
+      ctx.lineTo(px, basePy - ph * 0.52);
+      ctx.lineTo(px - pw * 0.32, basePy - ph * 0.42);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // 3) Near snow-draped woodland hills (bg26.png, transparent sky) + clean snowy valley floor
+    const hillImg = getBgLayer(7, 2);
+    const hillAnchor = Math.floor(viewH * 0.90);
+    if (hillImg) {
+      const hScale = Math.max(bgScale * 1.4, (viewH * 0.24) / Math.max(1, hillImg.naturalHeight));
+      const dw = Math.max(96, Math.round(hillImg.naturalWidth * hScale));
+      const dh = Math.max(28, Math.round(hillImg.naturalHeight * hScale));
+      const scroll = ((Math.floor(camX * zoom * 0.26) % dw) + dw) % dw;
+      const y = hillAnchor - dh;
+      for (let x = -scroll; x < viewW + dw; x += dw) {
+        ctx.drawImage(hillImg, Math.floor(x), y, dw + 1, dh + 1);
+      }
+    }
+
+    const valleyGrad = ctx.createLinearGradient(0, hillAnchor - 4, 0, viewH);
+    valleyGrad.addColorStop(0, '#7895ad');
+    valleyGrad.addColorStop(0.28, '#aac7de');
+    valleyGrad.addColorStop(1, '#dceefb');
+    ctx.fillStyle = valleyGrad;
+    ctx.fillRect(0, hillAnchor - 4, viewW, viewH - hillAnchor + 4);
+
+    // 4) Soft foreground frosted pine silhouettes + snowdrifts along lower edge
+    const fgY = viewH * 0.91;
+    const fgScroll = camX * zoom * 0.42;
+    ctx.fillStyle = 'rgba(224, 241, 254, 0.72)';
+    ctx.beginPath();
+    ctx.moveTo(-20, viewH);
+    for (let sx = -20; sx <= viewW + 40; sx += 28) {
+      const wx = sx + fgScroll;
+      ctx.lineTo(sx, fgY + Math.sin(wx * 0.014) * 7 + Math.cos(wx * 0.032) * 4);
+    }
+    ctx.lineTo(viewW + 40, viewH);
+    ctx.closePath();
+    ctx.fill();
+
+    // Subtle crisp icy horizon mist
+    const snowMist = ctx.createLinearGradient(0, viewH * 0.45, 0, viewH);
+    snowMist.addColorStop(0, 'rgba(224, 242, 254, 0)');
+    snowMist.addColorStop(1, 'rgba(240, 249, 255, 0.26)');
+    ctx.fillStyle = snowMist;
+    ctx.fillRect(0, viewH * 0.45, viewW, viewH * 0.55);
+
+    ctx.restore();
+    return;
+  }
+
+  // Dedicated Misty Twilight Forest Parallax for bgID === 5 (Rừng Sương Mù - replaces broken bg17/bg07/bg35)
+  if (bgID === 5) {
+    ctx.save();
+
+    // 1) Far misty mountain crest veiled in twilight fog
+    const farScroll = camX * zoom * 0.06;
+    ctx.fillStyle = '#243a52';
+    ctx.beginPath();
+    ctx.moveTo(-20, viewH);
+    for (let sx = -20; sx <= viewW + 40; sx += 24) {
+      const wx = sx + farScroll;
+      const y = viewH * 0.52 + Math.sin(wx * 0.0065) * 26 + Math.cos(wx * 0.017) * 12;
+      ctx.lineTo(sx, y);
+    }
+    ctx.lineTo(viewW + 40, viewH);
+    ctx.closePath();
+    ctx.fill();
+
+    // 2) Mid-far dense misty cedar & pine ridge
+    const midScroll = camX * zoom * 0.14;
+    const midBaseY = viewH * 0.66;
+    ctx.fillStyle = '#1b2e42';
+    ctx.beginPath();
+    ctx.moveTo(-20, viewH);
+    for (let sx = -20; sx <= viewW + 40; sx += 20) {
+      const wx = sx + midScroll;
+      ctx.lineTo(sx, midBaseY + Math.sin(wx * 0.01 + 1.2) * 12);
+    }
+    ctx.lineTo(viewW + 40, viewH);
+    ctx.closePath();
+    ctx.fill();
+
+    const cedarPeriod = 46;
+    const firstCedar = Math.floor(midScroll / cedarPeriod) - 1;
+    const cedarCount = Math.ceil(viewW / cedarPeriod) + 3;
+    ctx.fillStyle = '#17283a';
+    for (let c = 0; c < cedarCount; c++) {
+      const idx = firstCedar + c;
+      const px = idx * cedarPeriod + ((Math.abs(idx * 29) % 18) - 9) - midScroll;
+      const wx = idx * cedarPeriod + ((Math.abs(idx * 29) % 18) - 9);
+      const by = midBaseY + Math.sin(wx * 0.01 + 1.2) * 12 + 4;
+      const h = 34 + (Math.abs(idx * 23) % 24);
+      const w = h * 0.42;
+      ctx.beginPath();
+      ctx.moveTo(px, by - h);
+      ctx.lineTo(px + w * 0.5, by);
+      ctx.lineTo(px - w * 0.5, by);
+      ctx.closePath();
+      ctx.fill();
+    }
+
+    // Soft silver-blue valley fog sheet between mid and near forest layers
+    const midFog = ctx.createLinearGradient(0, viewH * 0.48, 0, viewH * 0.88);
+    midFog.addColorStop(0, 'rgba(128, 158, 188, 0)');
+    midFog.addColorStop(0.6, 'rgba(148, 178, 206, 0.28)');
+    midFog.addColorStop(1, 'rgba(166, 194, 218, 0.42)');
+    ctx.fillStyle = midFog;
+    ctx.fillRect(0, viewH * 0.48, viewW, viewH * 0.40);
+
+    // 3) Near ancient gnarled woodland silhouettes & mossy forest floor
+    const nearScroll = camX * zoom * 0.28;
+    const trunkPeriod = 148;
+    const firstTrunk = Math.floor(nearScroll / trunkPeriod) - 1;
+    const trunkCount = Math.ceil(viewW / trunkPeriod) + 3;
+    for (let t = 0; t < trunkCount; t++) {
+      const idx = firstTrunk + t;
+      const tx = idx * trunkPeriod + ((Math.abs(idx * 37) % 44) - 22) - nearScroll;
+      const tw = 14 + (Math.abs(idx * 13) % 10);
+      const canopyY = viewH * (0.24 + (Math.abs(idx * 11) % 3) * 0.06);
+
+      // Ancient tree trunk with gnarled flare
+      ctx.fillStyle = 'rgba(15, 25, 36, 0.72)';
+      ctx.beginPath();
+      ctx.moveTo(tx - tw * 0.4, canopyY);
+      ctx.lineTo(tx + tw * 0.4, canopyY);
+      ctx.lineTo(tx + tw * 0.75, viewH);
+      ctx.lineTo(tx - tw * 0.75, viewH);
+      ctx.closePath();
+      ctx.fill();
+
+      // Layered misty canopy silhouettes at top
+      ctx.fillStyle = 'rgba(18, 32, 46, 0.68)';
+      ctx.beginPath();
+      ctx.ellipse(tx, canopyY, tw * 3.1, 20, 0, 0, Math.PI * 2);
+      ctx.ellipse(tx - tw * 1.8, canopyY + 9, tw * 2.1, 14, 0, 0, Math.PI * 2);
+      ctx.ellipse(tx + tw * 1.9, canopyY + 10, tw * 2.2, 15, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    const floorGrad = ctx.createLinearGradient(0, viewH * 0.78, 0, viewH);
+    floorGrad.addColorStop(0, '#273a4c');
+    floorGrad.addColorStop(0.5, '#1b2b3a');
+    floorGrad.addColorStop(1, '#121d28');
+    ctx.fillStyle = floorGrad;
+    ctx.fillRect(0, viewH * 0.78, viewW, viewH * 0.22);
+
+    // 4) Drifting ground mist ribbons
+    for (let m = 0; m < 3; m++) {
+      const mSpeed = 0.012 + m * 0.006;
+      const mPeriod = viewW + 320;
+      const mx = ((m * 240 + time * mSpeed - camX * zoom * (0.22 + m * 0.08)) % mPeriod + mPeriod) % mPeriod - 160;
+      const my = viewH * (0.74 + m * 0.075);
+      const mg = ctx.createRadialGradient(mx + 140, my, 10, mx + 140, my, 160);
+      mg.addColorStop(0, 'rgba(186, 212, 236, 0.22)');
+      mg.addColorStop(1, 'rgba(186, 212, 236, 0)');
+      ctx.fillStyle = mg;
+      ctx.beginPath();
+      ctx.ellipse(mx + 140, my, 175, 22 + m * 4, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    ctx.restore();
+    return;
+  }
+
+  // Dedicated Frontier Canyon & Highlands Parallax for bgID === 3 (Thung Lũng Kuro / Vách Ichidai)
+  if (bgID === 3) {
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+
+    // 1) Far majestic violet-blue mountain range
+    const farScroll = camX * zoom * 0.0625;
+    ctx.fillStyle = '#4e7ca3';
+    ctx.beginPath();
+    ctx.moveTo(-20, viewH);
+    for (let sx = -20; sx <= viewW + 40; sx += 22) {
+      const wx = sx + farScroll;
+      const y = viewH * 0.50 + Math.sin(wx * 0.006) * 28 + Math.cos(wx * 0.015) * 14;
+      ctx.lineTo(sx, y);
+    }
+    ctx.lineTo(viewW + 40, viewH);
+    ctx.closePath();
+    ctx.fill();
+
+    // Soft atmospheric sky haze between far peaks and canyon cliffs
+    const farHaze = ctx.createLinearGradient(0, viewH * 0.48, 0, viewH * 0.80);
+    farHaze.addColorStop(0, 'rgba(195, 233, 252, 0)');
+    farHaze.addColorStop(1, 'rgba(195, 233, 252, 0.44)');
+    ctx.fillStyle = farHaze;
+    ctx.fillRect(0, viewH * 0.48, viewW, viewH * 0.32);
+
+    // 2) Mid-distance terraced rocky frontier canyon walls & mossy ledges
+    const midScroll = camX * zoom * 0.14;
+    ctx.fillStyle = '#53677a';
+    ctx.beginPath();
+    ctx.moveTo(-20, viewH);
+    for (let sx = -20; sx <= viewW + 40; sx += 24) {
+      const wx = sx + midScroll;
+      const mesa = Math.sin(wx * 0.008) * 20 + Math.sin(wx * 0.022) * 8;
+      ctx.lineTo(sx, viewH * 0.65 + mesa);
+    }
+    ctx.lineTo(viewW + 40, viewH);
+    ctx.closePath();
+    ctx.fill();
+
+    // Mossy green highland cap along canyon ridge
+    ctx.strokeStyle = '#6c8c58';
+    ctx.lineWidth = 4;
+    ctx.beginPath();
+    for (let sx = -20; sx <= viewW + 40; sx += 24) {
+      const wx = sx + midScroll;
+      const mesa = Math.sin(wx * 0.008) * 20 + Math.sin(wx * 0.022) * 8;
+      if (sx === -20) ctx.moveTo(sx, viewH * 0.65 + mesa + 1);
+      else ctx.lineTo(sx, viewH * 0.65 + mesa + 1);
+    }
+    ctx.stroke();
+
+    // 3) Near grassy valley hills (only the clean bush silhouette top strip of bg22, no zoomed gravel floor!)
+    const nearScroll = camX * zoom * 0.28;
+    const hillY = viewH * 0.80;
+    ctx.fillStyle = '#4e6b46';
+    ctx.beginPath();
+    ctx.moveTo(-20, viewH);
+    for (let sx = -20; sx <= viewW + 40; sx += 18) {
+      const wx = sx + nearScroll;
+      const wave = Math.sin(wx * 0.013) * 10 + Math.cos(wx * 0.029) * 5;
+      ctx.lineTo(sx, hillY + wave);
+    }
+    ctx.lineTo(viewW + 40, viewH);
+    ctx.closePath();
+    ctx.fill();
+
+    const valleyGrad = ctx.createLinearGradient(0, hillY, 0, viewH);
+    valleyGrad.addColorStop(0, '#5a7850');
+    valleyGrad.addColorStop(0.35, '#435840');
+    valleyGrad.addColorStop(1, '#2d3a2e');
+    ctx.fillStyle = valleyGrad;
+    ctx.fillRect(0, hillY + 12, viewW, viewH - hillY - 12);
+
+    ctx.restore();
+    return;
+  }
+
+  // Dedicated Blood-Dusk Crimson Marsh Parallax for bgID === 1 (Đầm Lầy Huyết Ảnh - replaces broken bg31/bg11/bg01)
+  if (bgID === 1) {
+    ctx.save();
+
+    // 1) Distant craggy volcanic silhouette backlit by crimson-amber sunset
+    const farScroll = camX * zoom * 0.06;
+    ctx.fillStyle = '#42171b';
+    ctx.beginPath();
+    ctx.moveTo(-20, viewH);
+    for (let sx = -20; sx <= viewW + 40; sx += 24) {
+      const wx = sx + farScroll;
+      const y = viewH * 0.57 + Math.sin(wx * 0.0075) * 20 + Math.cos(wx * 0.019) * 10;
+      ctx.lineTo(sx, y);
+    }
+    ctx.lineTo(viewW + 40, viewH);
+    ctx.closePath();
+    ctx.fill();
+
+    // Warm sunset horizon glow over the marsh
+    const duskGlow = ctx.createLinearGradient(0, viewH * 0.48, 0, viewH * 0.85);
+    duskGlow.addColorStop(0, 'rgba(249, 115, 22, 0)');
+    duskGlow.addColorStop(1, 'rgba(234, 88, 12, 0.24)');
+    ctx.fillStyle = duskGlow;
+    ctx.fillRect(0, viewH * 0.48, viewW, viewH * 0.37);
+
+    // 2) Mid-distance dead marsh cypresses & gnarled swamp trees
+    const midScroll = camX * zoom * 0.16;
+    const marshFloorY = viewH * 0.78;
+    ctx.fillStyle = '#2d1216';
+    ctx.fillRect(0, marshFloorY, viewW, viewH - marshFloorY);
+
+    const treePeriod = 112;
+    const firstTree = Math.floor(midScroll / treePeriod) - 1;
+    const treeCount = Math.ceil(viewW / treePeriod) + 3;
+    for (let t = 0; t < treeCount; t++) {
+      const idx = firstTree + t;
+      const tx = idx * treePeriod + ((Math.abs(idx * 31) % 34) - 17) - midScroll;
+      const th = 54 + (Math.abs(idx * 17) % 34);
+      const tw = 7 + (Math.abs(idx * 11) % 6);
+
+      ctx.fillStyle = '#281014';
+      ctx.beginPath();
+      ctx.moveTo(tx - tw, marshFloorY + 4);
+      ctx.lineTo(tx - tw * 0.35, marshFloorY - th);
+      ctx.lineTo(tx + tw * 0.35, marshFloorY - th);
+      ctx.lineTo(tx + tw, marshFloorY + 4);
+      ctx.closePath();
+      ctx.fill();
+
+      // Twisted crooked swamp branches
+      ctx.strokeStyle = '#281014';
+      ctx.lineWidth = Math.max(2, tw * 0.32);
+      ctx.beginPath();
+      ctx.moveTo(tx, marshFloorY - th * 0.68);
+      ctx.lineTo(tx - 16, marshFloorY - th * 0.92);
+      ctx.moveTo(tx, marshFloorY - th * 0.55);
+      ctx.lineTo(tx + 18, marshFloorY - th * 0.80);
+      ctx.stroke();
+
+      // Soft marsh canopy clump
+      ctx.fillStyle = 'rgba(42, 17, 21, 0.88)';
+      ctx.beginPath();
+      ctx.ellipse(tx, marshFloorY - th, 24 + (idx % 3) * 5, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // 3) Still crimson-amber swamp water reflection at bottom edge + reed clusters
+    const waterGrad = ctx.createLinearGradient(0, marshFloorY, 0, viewH);
+    waterGrad.addColorStop(0, '#361418');
+    waterGrad.addColorStop(0.55, '#541d1c');
+    waterGrad.addColorStop(1, '#260d11');
+    ctx.fillStyle = waterGrad;
+    ctx.fillRect(0, marshFloorY + 6, viewW, viewH - marshFloorY - 6);
+
+    const reedScroll = camX * zoom * 0.34;
+    const reedPeriod = 64;
+    const firstReed = Math.floor(reedScroll / reedPeriod) - 1;
+    const reedCount = Math.ceil(viewW / reedPeriod) + 3;
+    ctx.strokeStyle = '#1d0a0d';
+    ctx.lineWidth = 1.6;
+    for (let r = 0; r < reedCount; r++) {
+      const idx = firstReed + r;
+      const rx = idx * reedPeriod - reedScroll;
+      const ry = viewH * 0.92;
+      for (let b = -2; b <= 2; b++) {
+        ctx.beginPath();
+        ctx.moveTo(rx + b * 3, viewH);
+        ctx.quadraticCurveTo(rx + b * 4, ry, rx + b * 6 + Math.sin(time * 0.002 + idx + b) * 2, ry - 12 - Math.abs(b) * 2);
+        ctx.stroke();
+      }
+    }
+
+    ctx.restore();
+    return;
+  }
+
   // Draw order far -> near with exact bit-shift parallax speeds from GameCanvas.cs (>>4, >>3, >>2, >>1)
+  // High-quality bilinear smoothing removes shimmering/jaggies on heavily downsampled x4 background art!
   const specs = [
     { layer: 3, speed: 0.0625, anchorY: 0.78 },
     { layer: 2, speed: 0.125, anchorY: 0.85 },
@@ -252,8 +873,10 @@ function drawParallaxBackground(
   ];
 
   ctx.save();
-  ctx.imageSmoothingEnabled = false;
-  for (const spec of specs) {
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  for (let i = 0; i < specs.length; i++) {
+    const spec = specs[i];
     const img = getBgLayer(bgID, spec.layer);
     if (!img) continue;
     const dw = Math.max(24, Math.round(img.naturalWidth * bgScale));
@@ -261,7 +884,25 @@ function drawParallaxBackground(
     const scroll = ((Math.floor(camX * zoom * spec.speed) % dw) + dw) % dw;
     const y = Math.floor(viewH * spec.anchorY - dh);
     for (let x = -scroll; x < viewW + dw; x += dw) {
-      ctx.drawImage(img, Math.floor(x), y, dw + 2, dh + 1);
+      ctx.drawImage(img, Math.floor(x), y, dw + 1, dh + 1);
+    }
+
+    // Soft atmospheric horizon mist between far and mid layers to enhance depth perception
+    if (i === 1) {
+      const hazeY = Math.max(0, Math.floor(viewH * 0.42));
+      const haze = ctx.createLinearGradient(0, hazeY, 0, viewH);
+      if (isNightMist) {
+        haze.addColorStop(0, 'rgba(100, 125, 152, 0)');
+        haze.addColorStop(1, 'rgba(148, 175, 200, 0.20)');
+      } else if (isSunset) {
+        haze.addColorStop(0, 'rgba(253, 186, 116, 0)');
+        haze.addColorStop(1, 'rgba(254, 215, 170, 0.18)');
+      } else {
+        haze.addColorStop(0, 'rgba(219, 243, 255, 0)');
+        haze.addColorStop(1, 'rgba(224, 247, 255, 0.18)');
+      }
+      ctx.fillStyle = haze;
+      ctx.fillRect(0, hazeY, viewW, viewH - hazeY);
     }
   }
   ctx.restore();
@@ -274,6 +915,7 @@ export function renderGameWorld(
   state: RenderContextState,
 ): void {
   const { map, catalog, camX, camY, time, zoom } = state;
+  const nowEpoch = Date.now();
 
   // Read device pixel ratio from the current canvas transform so tile edges snap to physical hardware pixels.
   // Eliminates vertical/horizontal sub-pixel seam stripes on iPhone Retina & fractional zoom levels.
@@ -286,7 +928,7 @@ export function renderGameWorld(
   const snapCamY = devCamY / devScale;
 
   // 1. Sky + authentic parallax backgrounds (or cave rock backdrop)
-  drawParallaxBackground(ctx, viewW, viewH, map.bgID, snapCamX, zoom, map.zoneTheme);
+  drawParallaxBackground(ctx, viewW, viewH, map.bgID, snapCamX, zoom, time, map.zoneTheme);
 
   const visW = viewW / zoom;
   const visH = viewH / zoom;
@@ -312,7 +954,9 @@ export function renderGameWorld(
 
   ctx.save();
   ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.imageSmoothingEnabled = false;
+  // Tile slices are 96x96 with a 2px extruded border per side, so high-quality downsampling is razor-sharp with zero bleed!
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   for (let ty = startTy; ty <= endTy; ty++) {
     const dy0 = Math.floor(ty * ts * devScale - devCamY);
@@ -389,11 +1033,21 @@ export function renderGameWorld(
         continue;
       }
 
+      const isCaveMap = map.zoneTheme === 'cave' || map.zoneTheme === 'ice_cave';
+      const isIceCave = map.zoneTheme === 'ice_cave';
+
       if (isTopFall && twtfImg) {
         // Animated crest / lip of waterfall with smooth cross-fade
-        const slice = getTileSpriteSlice(map.tileID, tileCode);
-        if (slice) {
-          ctx.drawImage(slice.img, slice.sx, slice.sy, 96, 96, dx0, dy0, dw, dh);
+        if (isCaveMap) {
+          ctx.fillStyle = isIceCave ? '#2f5e84' : '#585049';
+          ctx.fillRect(dx0, dy0, dw, dh);
+          ctx.fillStyle = isIceCave ? '#bae6fd' : '#a89f94';
+          ctx.fillRect(dx0, dy0, dw, Math.max(2, Math.round(dh * 0.2)));
+        } else {
+          const slice = getTileSpriteSlice(map.tileID, tileCode, map.zoneTheme);
+          if (slice) {
+            ctx.drawImage(slice.img, slice.sx, slice.sy, 96, 96, dx0, dy0, dw, dh);
+          }
         }
         ctx.globalAlpha = 1 - fallBlend;
         ctx.drawImage(twtfImg, 0, fallSyA, 96, 96, dx0, dy0, dw, dh);
@@ -406,32 +1060,474 @@ export function renderGameWorld(
         continue;
       }
 
-      const slice = getTileSpriteSlice(map.tileID, tileCode);
+      // Dedicated procedural stone cavern pathways, floating rock ledges, solid walls, recessed tunnels & stone bridges for Cave / Ice Cave maps
+      if (isCaveMap) {
+        const isBridge = (tFlag & TILE_FLAGS.T_BRIDGE) !== 0;
+        const isWallCollision = (tFlag & (TILE_FLAGS.T_LEFT | TILE_FLAGS.T_RIGHT)) !== 0;
+        const isSolidGround = (tFlag & TILE_FLAGS.T_SOLIDGROUND) !== 0 || isWallCollision;
+        const isTopSurfaceFlag = (tFlag & TILE_FLAGS.T_TOP) !== 0;
+        const isTerrain = isSolidGround || isTopSurfaceFlag || isBridge;
+
+        // Completely skip outdoor cloned deco tiles (bamboo, trees, bushes, flowers, background props)
+        if (!isTerrain && !isWaterFlow) {
+          continue;
+        }
+
+        const isTerrainMask = (f: number) =>
+          (f & (TILE_FLAGS.T_TOP | TILE_FLAGS.T_SOLIDGROUND | TILE_FLAGS.T_BRIDGE | TILE_FLAGS.T_LEFT | TILE_FLAGS.T_RIGHT)) !== 0;
+        const isSolidMask = (f: number) =>
+          (f & (TILE_FLAGS.T_SOLIDGROUND | TILE_FLAGS.T_LEFT | TILE_FLAGS.T_RIGHT)) !== 0;
+        const isWaterMask = (f: number) =>
+          (f & (TILE_FLAGS.T_WATERFLOW | TILE_FLAGS.T_WATERFALL | TILE_FLAGS.T_TOPFALL)) !== 0;
+
+        const aboveFlag = ty > 0 ? map.types[(ty - 1) * map.tmw + tx] ?? 0 : 0;
+        const belowFlag = ty + 1 < map.tmh ? map.types[(ty + 1) * map.tmw + tx] ?? 0 : 0;
+        const leftFlag = tx > 0 ? map.types[ty * map.tmw + (tx - 1)] ?? 0 : 0;
+        const rightFlag = tx + 1 < map.tmw ? map.types[ty * map.tmw + (tx + 1)] ?? 0 : 0;
+
+        const walkTop = isWalkableCavePath(map, tx, ty);
+        const isTunnelBg = !isWaterFlow && !walkTop && isCaveTunnelBackdrop(map, tx, ty);
+        const leftIsTunnel = tx > 0 && isCaveTunnelBackdrop(map, tx - 1, ty);
+        const rightIsTunnel = tx + 1 < map.tmw && isCaveTunnelBackdrop(map, tx + 1, ty);
+        const belowIsTunnel = ty + 1 < map.tmh && isCaveTunnelBackdrop(map, tx, ty + 1);
+        const aboveIsTunnel = ty > 0 && isCaveTunnelBackdrop(map, tx, ty - 1);
+
+        const aboveAir = isTerrain && (!isTerrainMask(aboveFlag) || aboveIsTunnel) && !isWaterMask(aboveFlag);
+        const belowAir = isTerrain && (!isSolidMask(belowFlag) || belowIsTunnel) && !isWaterMask(belowFlag);
+        const leftAir = isTerrain && (!isTerrainMask(leftFlag) || leftIsTunnel);
+        const rightAir = isTerrain && (!isTerrainMask(rightFlag) || rightIsTunnel);
+        const h1 = tileHash(tx, ty, 1);
+        const h2 = tileHash(tx, ty, 2);
+
+        const drawRecessedTunnelCell = () => {
+          // Deep recessed cavern grotto behind walkable lower-tier corridors (no brick masonry, no foreground edge!)
+          ctx.fillStyle = isIceCave ? '#071b2e' : '#130f12';
+          ctx.fillRect(dx0, dy0, dw, dh);
+          // Subtle horizontal natural cavern strata band (far softer & darker than foreground walls)
+          if (ty % 2 === 0) {
+            ctx.fillStyle = isIceCave ? 'rgba(12, 42, 70, 0.28)' : 'rgba(28, 22, 24, 0.34)';
+            ctx.fillRect(dx0, dy0 + Math.round(dh * 0.25), dw, Math.round(dh * 0.45));
+          }
+          // Soft ambient ceiling shadow directly below an upper ledge/roof
+          if ((aboveFlag & (TILE_FLAGS.T_TOP | TILE_FLAGS.T_SOLIDGROUND)) !== 0 && !aboveIsTunnel) {
+            const ceilGrad = ctx.createLinearGradient(0, dy0, 0, dy0 + dh * 0.65);
+            ceilGrad.addColorStop(0, isIceCave ? 'rgba(3, 10, 20, 0.72)' : 'rgba(6, 4, 5, 0.74)');
+            ceilGrad.addColorStop(1, 'rgba(0, 0, 0, 0)');
+            ctx.fillStyle = ceilGrad;
+            ctx.fillRect(dx0, dy0, dw, Math.round(dh * 0.65));
+          }
+          // Subtle lateral depth vignette where tunnel corridor meets solid side cliff walls
+          if (isSolidMask(leftFlag) && !leftIsTunnel) {
+            ctx.fillStyle = isIceCave ? 'rgba(3, 10, 20, 0.48)' : 'rgba(6, 4, 5, 0.52)';
+            ctx.fillRect(dx0, dy0, Math.max(3, Math.round(dw * 0.26)), dh);
+          }
+          if (isSolidMask(rightFlag) && !rightIsTunnel) {
+            ctx.fillStyle = isIceCave ? 'rgba(3, 10, 20, 0.48)' : 'rgba(6, 4, 5, 0.52)';
+            ctx.fillRect(dx1 - Math.max(3, Math.round(dw * 0.26)), dy0, Math.max(3, Math.round(dw * 0.26)), dh);
+          }
+          // Faint subterranean depth speckles for natural grotto texture
+          if (h1 > 0.62) {
+            ctx.fillStyle = isIceCave ? 'rgba(56, 189, 248, 0.06)' : 'rgba(196, 174, 152, 0.05)';
+            ctx.beginPath();
+            ctx.ellipse(dx0 + dw * (0.25 + h2 * 0.5), dy0 + dh * (0.3 + h1 * 0.4), dw * 0.16, dh * 0.06, 0, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        };
+
+        if (isTunnelBg) {
+          drawRecessedTunnelCell();
+          continue;
+        }
+
+        if (isBridge) {
+          const leftIsBridge = (leftFlag & TILE_FLAGS.T_BRIDGE) !== 0;
+          const rightIsBridge = (rightFlag & TILE_FLAGS.T_BRIDGE) !== 0;
+          const slabH = Math.max(6, Math.round(dh * 0.36));
+          const sag = Math.round(dh * 0.04 * (Math.sin(tx * 0.8) * 0.5 + 0.5));
+          const topY = dy0 + sag;
+
+          // Subtle cavern stone arch shadow underneath bridge deck
+          ctx.fillStyle = isIceCave ? 'rgba(4, 18, 34, 0.62)' : 'rgba(12, 9, 9, 0.68)';
+          ctx.fillRect(dx0, topY + slabH - 1, dw, Math.max(3, Math.round(dh * 0.20)));
+
+          // Hewn stone bridge deck beam
+          ctx.fillStyle = isIceCave ? '#336185' : '#574e47';
+          ctx.fillRect(dx0, topY, dw, slabH);
+
+          // Individual beveled stone planks across the bridge
+          const plankGap = Math.max(1, Math.round(dw * 0.05));
+          const plankW = Math.max(3, Math.floor((dw - plankGap * 2) / 2));
+          for (let pk = 0; pk < 2; pk++) {
+            const px = dx0 + pk * (plankW + plankGap);
+            ctx.fillStyle = isIceCave
+              ? pk === 0 ? '#79b8df' : '#6eaad1'
+              : pk === 0 ? '#baa994' : '#ab9b87';
+            ctx.beginPath();
+            ctx.roundRect(px, topY, plankW, Math.max(3, Math.round(slabH * 0.74)), 1.5);
+            ctx.fill();
+            ctx.fillStyle = isIceCave ? 'rgba(235, 249, 255, 0.85)' : 'rgba(246, 236, 220, 0.85)';
+            ctx.fillRect(px + 1, topY, Math.max(1, plankW - 2), Math.max(1, Math.round(dh * 0.07)));
+          }
+
+          // Hanging iron/rope railing along bridge
+          const railPostH = Math.max(6, Math.round(dh * 0.34));
+          ctx.strokeStyle = isIceCave ? 'rgba(186, 230, 253, 0.58)' : 'rgba(176, 158, 136, 0.72)';
+          ctx.lineWidth = Math.max(1, Math.round(dh * 0.05));
+          ctx.beginPath();
+          ctx.moveTo(dx0, topY - railPostH * 0.72);
+          ctx.quadraticCurveTo(dx0 + dw * 0.5, topY - railPostH * 0.52, dx1, topY - railPostH * 0.72);
+          ctx.stroke();
+
+          // Stone pillar posts at bridge ends and periodic spans
+          if (!leftIsBridge || tx % 3 === 0) {
+            const postX = !leftIsBridge ? dx0 : dx0 + Math.round(dw * 0.44);
+            const postW = Math.max(2, Math.round(dw * 0.14));
+            ctx.fillStyle = isIceCave ? '#4e84ad' : '#6f655c';
+            ctx.fillRect(postX, topY - railPostH, postW, railPostH + slabH);
+            ctx.fillStyle = isIceCave ? '#bae6fd' : '#d6c8b6';
+            ctx.fillRect(postX, topY - railPostH, postW, Math.max(2, Math.round(dh * 0.08)));
+          }
+          if (!rightIsBridge) {
+            const postW = Math.max(2, Math.round(dw * 0.14));
+            ctx.fillStyle = isIceCave ? '#4e84ad' : '#6f655c';
+            ctx.fillRect(dx1 - postW, topY - railPostH, postW, railPostH + slabH);
+            ctx.fillStyle = isIceCave ? '#bae6fd' : '#d6c8b6';
+            ctx.fillRect(dx1 - postW, topY - railPostH, postW, Math.max(2, Math.round(dh * 0.08)));
+          }
+          continue;
+        }
+
+        if ((isTopSurfaceFlag && !isSolidGround) || (isSolidGround && walkTop && belowIsTunnel)) {
+          // Overhanging rock shelf or one-way cavern ledge above open tunnel air / sky:
+          // Render recessed tunnel backdrop underneath when spanning a lower cavern corridor!
+          if (belowIsTunnel) {
+            drawRecessedTunnelCell();
+          }
+
+          const slabH = Math.max(6, Math.round(dh * (belowIsTunnel ? 0.40 : 0.38)));
+          const leftRound = leftAir ? Math.round(Math.min(dw, dh) * 0.32) : 0;
+          const rightRound = rightAir ? Math.round(Math.min(dw, dh) * 0.32) : 0;
+
+          // Tapered dark rock arch underside beneath the shelf slab
+          const underDepth = Math.round(dh * (0.26 + h1 * 0.16));
+          ctx.fillStyle = isIceCave ? '#133252' : '#2d2421';
+          ctx.beginPath();
+          ctx.moveTo(dx0 + (leftAir ? Math.round(dw * 0.08) : 0), dy0 + slabH - 1);
+          ctx.lineTo(dx1 - (rightAir ? Math.round(dw * 0.08) : 0), dy0 + slabH - 1);
+          ctx.lineTo(dx0 + dw * (0.68 + h2 * 0.12), dy0 + slabH + underDepth * 0.85);
+          ctx.lineTo(dx0 + dw * (0.36 + h1 * 0.18), dy0 + slabH + underDepth);
+          ctx.lineTo(dx0 + (leftAir ? Math.round(dw * 0.14) : 0), dy0 + slabH + underDepth * 0.55);
+          ctx.closePath();
+          ctx.fill();
+
+          // Dark shadow rim separating bright walkable platform from dark rock underside
+          ctx.fillStyle = isIceCave ? 'rgba(4, 15, 28, 0.78)' : 'rgba(12, 9, 9, 0.78)';
+          ctx.fillRect(dx0 + (leftAir ? Math.round(dw * 0.08) : 0), dy0 + slabH, dw - (leftAir ? Math.round(dw * 0.08) : 0) - (rightAir ? Math.round(dw * 0.08) : 0), Math.max(2, Math.round(dh * 0.10)));
+
+          // Main bright carved limestone / crystal ledge body
+          ctx.fillStyle = isIceCave ? '#66add8' : '#a89885';
+          ctx.beginPath();
+          ctx.roundRect(dx0, dy0, dw, slabH, [leftRound, rightRound, Math.round(dw * 0.08), Math.round(dw * 0.08)]);
+          ctx.fill();
+
+          // Luminous walkable stone path strip along top
+          ctx.fillStyle = isIceCave ? '#e4f7ff' : '#ede2d2';
+          ctx.beginPath();
+          ctx.roundRect(
+            dx0 + (leftAir ? Math.round(dw * 0.04) : 0),
+            dy0,
+            dw - (leftAir ? Math.round(dw * 0.04) : 0) - (rightAir ? Math.round(dw * 0.04) : 0),
+            Math.max(2, Math.round(slabH * 0.52)),
+            [leftRound, rightRound, 0, 0],
+          );
+          ctx.fill();
+
+          // Subtle interlocking flagstone seam
+          if (tx % 2 === 0 && !leftAir) {
+            ctx.fillStyle = isIceCave ? 'rgba(16, 48, 78, 0.50)' : 'rgba(34, 27, 24, 0.52)';
+            ctx.fillRect(dx0, dy0 + 1, Math.max(1, Math.round(dw * 0.06)), slabH - 2);
+          }
+
+          // Tapered hanging icicle or rock stalactite chip beneath floating/tunnel ledges
+          if (belowAir && h1 > 0.36) {
+            const ix = dx0 + Math.round(dw * (0.28 + h2 * 0.44));
+            const iw = Math.max(2, Math.round(dw * 0.14));
+            const ih = Math.max(4, Math.round(dh * (isIceCave ? 0.32 : 0.20)));
+            ctx.fillStyle = isIceCave ? 'rgba(125, 211, 252, 0.85)' : '#3d332f';
+            ctx.beginPath();
+            ctx.moveTo(ix - iw * 0.5, dy0 + slabH + Math.round(underDepth * 0.55));
+            ctx.lineTo(ix + iw * 0.5, dy0 + slabH + Math.round(underDepth * 0.55));
+            ctx.lineTo(ix, dy0 + slabH + Math.round(underDepth * 0.55) + ih);
+            ctx.closePath();
+            ctx.fill();
+          }
+          continue;
+        }
+
+        if (isSolidGround) {
+          const leftSolid = isSolidMask(leftFlag) && !leftIsTunnel;
+          const rightSolid = isSolidMask(rightFlag) && !rightIsTunnel;
+          const isVerticalBarrier = isWallCollision || (!walkTop && (!leftSolid || !rightSolid));
+          const tlR = (aboveAir || walkTop) && !leftSolid ? Math.round(Math.min(dw, dh) * 0.30) : 0;
+          const trR = (aboveAir || walkTop) && !rightSolid ? Math.round(Math.min(dw, dh) * 0.30) : 0;
+          const brR = belowAir && !rightSolid ? Math.round(Math.min(dw, dh) * 0.26) : 0;
+          const blR = belowAir && !leftSolid ? Math.round(Math.min(dw, dh) * 0.26) : 0;
+          const hasClip = tlR > 0 || trR > 0 || brR > 0 || blR > 0;
+
+          if (hasClip) {
+            ctx.save();
+            ctx.beginPath();
+            ctx.roundRect(dx0, dy0, dw, dh, [tlR, trR, brR, blR]);
+            ctx.clip();
+          }
+
+          // Heavy foreground rock wall fill — distinctly darker & crisper than open cavern tunnels and bright walkways
+          const rockPalette = isIceCave
+            ? isVerticalBarrier
+              ? ['#0e253b', '#122e4a', '#0b1e31', '#153453']
+              : ['#13304c', '#183a5b', '#102840', '#1c4266']
+            : isVerticalBarrier
+              ? ['#201918', '#261e1c', '#1a1413', '#2b221f']
+              : ['#2a221f', '#322925', '#241c1a', '#382e29'];
+          ctx.fillStyle = rockPalette[Math.floor(h1 * rockPalette.length) % rockPalette.length];
+          ctx.fillRect(dx0, dy0, dw, dh);
+
+          // Procedural interlocking heavy cavern masonry blocks so solid rock reads as impassable mass
+          const rowSplit = Math.round(dh * (0.48 + (h2 - 0.5) * 0.08));
+          const row1Offset = (ty % 2 === 0 ? 0.52 : 0.36) * dw + (h1 - 0.5) * dw * 0.14;
+          const row2Offset = (ty % 2 === 0 ? 0.28 : 0.64) * dw + (h2 - 0.5) * dw * 0.14;
+          const mortarColor = isIceCave ? 'rgba(3, 12, 24, 0.84)' : 'rgba(10, 7, 7, 0.86)';
+          const highlightColor = isIceCave ? 'rgba(125, 211, 252, 0.20)' : 'rgba(204, 184, 162, 0.14)';
+          const facetColor = isIceCave ? 'rgba(42, 114, 172, 0.26)' : 'rgba(98, 82, 70, 0.26)';
+
+          // Upper rock block facet
+          ctx.fillStyle = facetColor;
+          ctx.beginPath();
+          ctx.roundRect(dx0 + 2, dy0 + 2, Math.max(2, Math.round(row1Offset) - 3), Math.max(2, rowSplit - 3), 2);
+          ctx.fill();
+          ctx.fillStyle = highlightColor;
+          ctx.fillRect(dx0 + 2, dy0 + 2, Math.max(2, Math.round(row1Offset) - 4), Math.max(1, Math.round(dh * 0.07)));
+
+          // Lower right rock block facet
+          if (h2 > 0.28) {
+            ctx.fillStyle = facetColor;
+            ctx.beginPath();
+            ctx.roundRect(
+              dx0 + Math.round(row2Offset) + 1,
+              dy0 + rowSplit + 2,
+              Math.max(2, dw - Math.round(row2Offset) - 3),
+              Math.max(2, dh - rowSplit - 4),
+              2,
+            );
+            ctx.fill();
+          }
+
+          // Deep recessed stone mortar seams
+          ctx.fillStyle = mortarColor;
+          ctx.fillRect(dx0, dy0 + rowSplit, dw, Math.max(1, Math.round(dh * 0.08)));
+          ctx.fillRect(dx0 + Math.round(row1Offset), dy0, Math.max(1, Math.round(dw * 0.08)), rowSplit);
+          ctx.fillRect(dx0 + Math.round(row2Offset), dy0 + rowSplit, Math.max(1, Math.round(dw * 0.08)), dh - rowSplit);
+
+          // Diagonal chiseled rock-wall striations on blocking cliff walls (unmistakably NOT open air)
+          if (isVerticalBarrier && !walkTop) {
+            ctx.strokeStyle = isIceCave ? 'rgba(147, 214, 248, 0.14)' : 'rgba(182, 160, 140, 0.11)';
+            ctx.lineWidth = Math.max(1, Math.round(dw * 0.06));
+            ctx.beginPath();
+            ctx.moveTo(dx0 + dw * 0.18, dy0 + dh * 0.22);
+            ctx.lineTo(dx0 + dw * 0.48, dy0 + dh * 0.56);
+            ctx.moveTo(dx0 + dw * 0.54, dy0 + dh * 0.42);
+            ctx.lineTo(dx0 + dw * 0.84, dy0 + dh * 0.78);
+            ctx.stroke();
+          }
+
+          // Occasional subtle mineral vein / moss / quartz crystal glint inside stone
+          if (h1 > 0.74) {
+            ctx.fillStyle = isIceCave ? 'rgba(125, 211, 252, 0.28)' : 'rgba(122, 138, 96, 0.26)';
+            ctx.beginPath();
+            ctx.ellipse(dx0 + dw * (0.25 + h2 * 0.5), dy0 + dh * (0.3 + h1 * 0.4), dw * 0.14, dh * 0.07, h2 * 0.8, 0, Math.PI * 2);
+            ctx.fill();
+          }
+
+          // Bold outer wall silhouette + chiseled cliff-edge rim lighting where solid wall meets open cave air or tunnel gallery
+          const outerStrokeW = Math.max(1.5, Math.round(dw * 0.07));
+          const rimW = Math.max(2, Math.round(dw * 0.13));
+          if (!leftSolid && !isWaterMask(leftFlag)) {
+            ctx.fillStyle = isIceCave ? '#030d18' : '#080606';
+            ctx.fillRect(dx0, dy0, outerStrokeW, dh);
+            ctx.fillStyle = isIceCave ? 'rgba(125, 211, 252, 0.58)' : 'rgba(186, 164, 140, 0.52)';
+            ctx.fillRect(dx0 + outerStrokeW, dy0, rimW, dh);
+          }
+          if (!rightSolid && !isWaterMask(rightFlag)) {
+            ctx.fillStyle = isIceCave ? '#030d18' : '#080606';
+            ctx.fillRect(dx1 - outerStrokeW, dy0, outerStrokeW, dh);
+            ctx.fillStyle = isIceCave ? 'rgba(56, 189, 248, 0.42)' : 'rgba(138, 120, 102, 0.42)';
+            ctx.fillRect(dx1 - outerStrokeW - rimW, dy0, rimW, dh);
+          }
+          if (belowAir) {
+            ctx.fillStyle = isIceCave ? '#030d18' : '#080606';
+            ctx.fillRect(dx0, dy1 - outerStrokeW, dw, outerStrokeW);
+            ctx.fillStyle = isIceCave ? 'rgba(56, 189, 248, 0.28)' : 'rgba(120, 104, 88, 0.26)';
+            ctx.fillRect(dx0, dy1 - outerStrokeW - Math.max(1, Math.round(dh * 0.08)), dw, Math.max(1, Math.round(dh * 0.08)));
+          }
+
+          // Bright carved walkable flagstone road slab across EVERY walkable cave floor (open air AND lower tunnel tiers!)
+          if (walkTop) {
+            const slabH = Math.max(7, Math.round(dh * 0.42));
+            const leftPad = !leftSolid ? Math.round(dw * 0.06) : 0;
+            const rightPad = !rightSolid ? Math.round(dw * 0.06) : 0;
+
+            // Deep drop shadow lip separating the bright stone walkway from the darker rock wall beneath
+            ctx.fillStyle = isIceCave ? 'rgba(3, 14, 28, 0.86)' : 'rgba(10, 8, 7, 0.86)';
+            ctx.fillRect(dx0, dy0 + slabH, dw, Math.max(3, Math.round(dh * 0.12)));
+
+            // Continuous beveled stone flagstone slab
+            ctx.fillStyle = isIceCave ? '#5ba5d1' : '#9c8b78';
+            ctx.beginPath();
+            ctx.roundRect(dx0, dy0, dw, slabH, [tlR, trR, 0, 0]);
+            ctx.fill();
+
+            // Bright upper walkway surface (makes every walkable cave road pop clearly against dark rock walls)
+            ctx.fillStyle = isIceCave ? '#b8e7fc' : '#d8cab8';
+            ctx.beginPath();
+            ctx.roundRect(
+              dx0 + leftPad,
+              dy0,
+              Math.max(2, dw - leftPad - rightPad),
+              Math.max(3, Math.round(slabH * 0.60)),
+              [tlR, trR, 0, 0],
+            );
+            ctx.fill();
+
+            // Crisp bright rim along top edge of path
+            ctx.fillStyle = isIceCave ? '#f2fbff' : '#f4ece0';
+            ctx.fillRect(
+              dx0 + (tlR > 0 ? Math.round(tlR * 0.55) : 0),
+              dy0,
+              Math.max(2, dw - (tlR > 0 ? Math.round(tlR * 0.55) : 0) - (trR > 0 ? Math.round(trR * 0.55) : 0)),
+              Math.max(2, Math.round(dh * 0.09)),
+            );
+
+            // Chiseled flagstone joint notch every tile/alternating tile for crisp walkable-road rhythm
+            const jointX = dx0 + Math.round(dw * (tx % 2 === 0 ? 0.54 : 0.22));
+            if (jointX > dx0 + 3 && jointX < dx1 - 3) {
+              ctx.fillStyle = isIceCave ? 'rgba(16, 48, 78, 0.56)' : 'rgba(34, 27, 24, 0.58)';
+              ctx.fillRect(jointX, dy0 + 1, Math.max(1, Math.round(dw * 0.05)), slabH - 1);
+              ctx.fillStyle = isIceCave ? 'rgba(242, 251, 255, 0.48)' : 'rgba(246, 236, 222, 0.42)';
+              ctx.fillRect(jointX + Math.max(1, Math.round(dw * 0.05)), dy0 + 1, 1, Math.max(1, slabH - 2));
+            }
+          }
+
+          if (hasClip) {
+            ctx.restore();
+          }
+
+          // Tapered hanging rock chips / icicles beneath exposed overhangs
+          if (belowAir && h2 > 0.42) {
+            const ix = dx0 + Math.round(dw * (0.26 + h1 * 0.48));
+            const iw = Math.max(2, Math.round(dw * 0.14));
+            const ih = Math.max(4, Math.round(dh * (isIceCave ? 0.34 : 0.22)));
+            ctx.fillStyle = isIceCave ? 'rgba(125, 211, 252, 0.86)' : '#382e2a';
+            ctx.beginPath();
+            ctx.moveTo(ix - iw * 0.5, dy1 - 1);
+            ctx.lineTo(ix + iw * 0.5, dy1 - 1);
+            ctx.lineTo(ix, dy1 - 1 + ih);
+            ctx.closePath();
+            ctx.fill();
+          }
+        }
+
+        // Subterranean spring water (calm emerald-teal in stone caves, glacial blue in ice caves)
+        if (isWaterFlow) {
+          const isSubmerged = isWaterMask(aboveFlag);
+          const waterGrad = ctx.createLinearGradient(0, dy0, 0, dy1);
+          if (isIceCave) {
+            waterGrad.addColorStop(0, isSubmerged ? 'rgba(10, 46, 74, 0.78)' : 'rgba(28, 118, 168, 0.80)');
+            waterGrad.addColorStop(1, 'rgba(7, 30, 52, 0.88)');
+          } else {
+            waterGrad.addColorStop(0, isSubmerged ? 'rgba(14, 48, 52, 0.76)' : 'rgba(26, 92, 98, 0.76)');
+            waterGrad.addColorStop(1, 'rgba(11, 32, 36, 0.88)');
+          }
+          ctx.fillStyle = waterGrad;
+          ctx.fillRect(dx0, dy0, dw, dh);
+          if (!isSubmerged) {
+            const foamAlpha = 0.26 + 0.18 * Math.sin(time * 0.0045 + tx * 0.95);
+            ctx.fillStyle = isIceCave
+              ? `rgba(224, 248, 255, ${(foamAlpha + 0.18).toFixed(2)})`
+              : `rgba(196, 232, 224, ${foamAlpha.toFixed(2)})`;
+            ctx.fillRect(dx0, dy0, dw, Math.max(2, Math.round(dh * 0.10)));
+          } else {
+            const shimmerX = dx0 + Math.floor((time * 0.032 + ty * 41) % Math.max(1, dw));
+            ctx.fillStyle = isIceCave ? 'rgba(186, 230, 253, 0.16)' : 'rgba(153, 220, 210, 0.12)';
+            ctx.fillRect(shimmerX, dy0 + Math.floor(dh * 0.42), Math.min(Math.max(3, Math.floor(dw * 0.34)), dx1 - shimmerX), Math.max(1, Math.floor(dh * 0.10)));
+          }
+        }
+        continue;
+      }
+
+      const fallbackSolidColor =
+        map.zoneTheme === 'snow' ? '#43566b' : '#4e3b2a';
+
+      const isThemedTerrain = map.zoneTheme === 'snow';
+      const isTerrainTile = (tFlag & (TILE_FLAGS.T_TOP | TILE_FLAGS.T_SOLIDGROUND)) !== 0;
+      const aboveFlag = ty > 0 ? map.types[(ty - 1) * map.tmw + tx] ?? 0 : 0;
+      const belowFlag = ty + 1 < map.tmh ? map.types[(ty + 1) * map.tmw + tx] ?? 0 : 0;
+      const leftFlag = tx > 0 ? map.types[ty * map.tmw + (tx - 1)] ?? 0 : 0;
+      const rightFlag = tx + 1 < map.tmw ? map.types[ty * map.tmw + (tx + 1)] ?? 0 : 0;
+      const aboveAir =
+        isTerrainTile &&
+        (aboveFlag & (TILE_FLAGS.T_TOP | TILE_FLAGS.T_SOLIDGROUND | TILE_FLAGS.T_WATERFLOW | TILE_FLAGS.T_WATERFALL)) === 0;
+      const belowAir =
+        isTerrainTile &&
+        (belowFlag & (TILE_FLAGS.T_TOP | TILE_FLAGS.T_SOLIDGROUND | TILE_FLAGS.T_WATERFLOW | TILE_FLAGS.T_WATERFALL)) === 0;
+      const leftAir =
+        isTerrainTile &&
+        (leftFlag & (TILE_FLAGS.T_TOP | TILE_FLAGS.T_SOLIDGROUND)) === 0;
+      const rightAir =
+        isTerrainTile &&
+        (rightFlag & (TILE_FLAGS.T_TOP | TILE_FLAGS.T_SOLIDGROUND)) === 0;
+
+      const tlR = isThemedTerrain && aboveAir && leftAir ? Math.round(Math.min(dw, dh) * 0.36) : 0;
+      const trR = isThemedTerrain && aboveAir && rightAir ? Math.round(Math.min(dw, dh) * 0.36) : 0;
+      const brR = isThemedTerrain && belowAir && rightAir ? Math.round(Math.min(dw, dh) * 0.24) : 0;
+      const blR = isThemedTerrain && belowAir && leftAir ? Math.round(Math.min(dw, dh) * 0.24) : 0;
+      const hasRoundedClip = tlR > 0 || trR > 0 || brR > 0 || blR > 0;
+
+      if (hasRoundedClip) {
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(dx0, dy0, dw, dh, [tlR, trR, brR, blR]);
+        ctx.clip();
+      }
+
+      const slice = getTileSpriteSlice(map.tileID, tileCode, map.zoneTheme);
       if (slice) {
         ctx.drawImage(slice.img, slice.sx, slice.sy, 96, 96, dx0, dy0, dw, dh);
       } else if (isWaterFlow && (tFlag & TILE_FLAGS.T_SOLIDGROUND) !== 0) {
-        const bgSlice = getTileSpriteSlice(map.tileID, 22);
+        const bgSlice = getTileSpriteSlice(map.tileID, 22, map.zoneTheme);
         if (bgSlice) {
           ctx.drawImage(bgSlice.img, bgSlice.sx, bgSlice.sy, 96, 96, dx0, dy0, dw, dh);
         } else {
-          ctx.fillStyle = '#4e3b2a';
+          ctx.fillStyle = fallbackSolidColor;
           ctx.fillRect(dx0, dy0, dw, dh);
         }
       } else if ((tFlag & TILE_FLAGS.T_SOLIDGROUND) !== 0) {
-        ctx.fillStyle = '#4e3b2a';
+        ctx.fillStyle = fallbackSolidColor;
         ctx.fillRect(dx0, dy0, dw, dh);
       }
 
+      if (hasRoundedClip) {
+        ctx.restore();
+      }
+
       if (isWaterFlow && waterImg) {
-        const aboveFlag = ty > 0 ? map.types[(ty - 1) * map.tmw + tx] ?? 0 : 0;
         const isSubmerged =
           (aboveFlag & (TILE_FLAGS.T_WATERFLOW | TILE_FLAGS.T_WATERFALL | TILE_FLAGS.T_TOPFALL)) !== 0;
-        ctx.globalAlpha = 0.84;
+        ctx.globalAlpha = 0.88;
         if (isSubmerged) {
           ctx.drawImage(waterImg, 206, 119, 96, 96, dx0, dy0, dw, dh);
           const shimmerX = dx0 + Math.floor(((time * 0.045 + ty * 37) % Math.max(1, dw)));
           const shimmerW = Math.max(3, Math.floor(dw * 0.38));
-          ctx.fillStyle = 'rgba(210, 246, 255, 0.22)';
+          ctx.fillStyle = 'rgba(210, 246, 255, 0.24)';
           ctx.fillRect(shimmerX, dy0 + Math.floor(dh * 0.38), Math.min(shimmerW, dx1 - shimmerX), Math.max(2, Math.floor(dh * 0.14)));
         } else {
           const waveShift = Math.floor((time * 0.036) % 96);
@@ -441,59 +1537,177 @@ export function renderGameWorld(
           if (waveShift > 0) {
             ctx.drawImage(waterImg, flowSx, flowSy, waveShift, 96, dx0 + destW1, dy0, dw - destW1, dh);
           }
+          // Crisp animated surface glint line along water top edge
+          const foamAlpha = 0.34 + 0.22 * Math.sin(time * 0.0055 + tx * 0.9);
+          ctx.fillStyle = `rgba(224, 249, 255, ${foamAlpha.toFixed(2)})`;
+          ctx.fillRect(dx0, dy0 + Math.max(1, Math.floor(dh * 0.06)), dw, Math.max(1, Math.floor(dh * 0.08)));
+        }
+        if (map.zoneTheme === 'snow') {
+          // Icy glaze & crystalline reflection on frozen winter water
+          ctx.fillStyle = 'rgba(224, 247, 255, 0.22)';
+          ctx.fillRect(dx0, dy0, dw, dh);
+          if (!isSubmerged) {
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.55)';
+            ctx.fillRect(dx0, dy0, dw, Math.max(2, Math.round(dh * 0.12)));
+          }
         }
         ctx.globalAlpha = 1;
       }
 
-      // Snow & Ice-Cavern surface crust overlay on top edges of platforms and solid ground
-      if (map.zoneTheme === 'snow' || map.zoneTheme === 'ice_cave') {
-        const aboveFlag = ty > 0 ? map.types[(ty - 1) * map.tmw + tx] ?? 0 : 0;
-        const isGroundSurface =
-          (tFlag & (TILE_FLAGS.T_TOP | TILE_FLAGS.T_SOLIDGROUND)) !== 0 &&
-          (aboveFlag & (TILE_FLAGS.T_TOP | TILE_FLAGS.T_SOLIDGROUND | TILE_FLAGS.T_WATERFLOW | TILE_FLAGS.T_WATERFALL)) === 0;
-        if (isGroundSurface) {
-          const capH = Math.max(3, Math.round(dh * 0.24));
-          ctx.fillStyle = map.zoneTheme === 'ice_cave' ? 'rgba(186, 230, 253, 0.88)' : 'rgba(244, 250, 255, 0.94)';
-          ctx.fillRect(dx0, dy0, dw, capH);
-          ctx.fillStyle = map.zoneTheme === 'ice_cave' ? 'rgba(56, 189, 248, 0.55)' : 'rgba(186, 230, 253, 0.72)';
-          ctx.fillRect(dx0, dy0 + capH, dw, Math.max(1, Math.round(dh * 0.09)));
-          // Crisp pixel snow drips / icicles
-          const dripW = Math.max(2, Math.floor(dw * 0.22));
-          const dripX1 = dx0 + Math.floor(dw * ((tx * 3) % 5) * 0.16);
-          const dripX2 = dx0 + Math.floor(dw * 0.68);
-          ctx.fillRect(dripX1, dy0 + capH, dripW, Math.max(2, Math.round(dh * 0.16)));
-          ctx.fillRect(dripX2, dy0 + capH, dripW, Math.max(2, Math.round(dh * 0.13)));
-        } else if (map.zoneTheme === 'ice_cave' && (tFlag & TILE_FLAGS.T_SOLIDGROUND) !== 0) {
-          ctx.fillStyle = 'rgba(14, 165, 233, 0.14)';
-          ctx.fillRect(dx0, dy0, dw, dh);
+      // Sculpted organic rounded snowdrifts & tapered icicles for Snow maps
+      if (map.zoneTheme === 'snow') {
+        if (aboveAir) {
+          // Continuous height profile across adjacent tiles so snowdrifts flow seamlessly with zero seam steps
+          const capL = Math.max(3, Math.round(dh * (0.22 + 0.06 * Math.sin(tx * 1.45 + ty * 0.7))));
+          const capR = Math.max(3, Math.round(dh * (0.22 + 0.06 * Math.sin((tx + 1) * 1.45 + ty * 0.7))));
+          const capMid = Math.max(3, Math.round(dh * (0.23 + 0.06 * Math.sin((tx + 0.5) * 1.45 + ty * 0.7))));
+          const topLift = Math.max(1, Math.round(dh * 0.07));
+          const leftWrap = leftAir ? Math.round(dw * 0.22) : 0;
+          const rightWrap = rightAir ? Math.round(dw * 0.22) : 0;
+          const shadowPad = Math.max(2, Math.round(dh * 0.08));
+
+          // Soft icy-blue under-shadow rim hugging the continuous curve
+          ctx.fillStyle = 'rgba(147, 197, 253, 0.72)';
+          ctx.beginPath();
+          if (leftAir) {
+            ctx.moveTo(dx0, dy0 + capL + shadowPad + Math.round(dh * 0.08));
+            ctx.quadraticCurveTo(dx0, dy0 - topLift, dx0 + leftWrap, dy0 - topLift);
+          } else {
+            ctx.moveTo(dx0, dy0 + capL + shadowPad);
+            ctx.lineTo(dx0, dy0 - topLift * 0.6);
+          }
+          ctx.quadraticCurveTo(dx0 + dw * 0.5, dy0 - topLift, rightAir ? dx1 - rightWrap : dx1, dy0 - (rightAir ? topLift : topLift * 0.6));
+          if (rightAir) {
+            ctx.quadraticCurveTo(dx1, dy0 - topLift, dx1, dy0 + capR + shadowPad + Math.round(dh * 0.08));
+          } else {
+            ctx.lineTo(dx1, dy0 + capR + shadowPad);
+          }
+          ctx.quadraticCurveTo(dx0 + dw * 0.5, dy0 + capMid + shadowPad + 1, dx0, dy0 + capL + shadowPad + (leftAir ? Math.round(dh * 0.08) : 0));
+          ctx.closePath();
+          ctx.fill();
+
+          // Fluffy continuous snow blanket wrapping smoothly around outer cliff edges
+          ctx.fillStyle = '#f5fbff';
+          ctx.beginPath();
+          if (leftAir) {
+            ctx.moveTo(dx0, dy0 + capL + Math.round(dh * 0.05));
+            ctx.quadraticCurveTo(dx0, dy0 - topLift, dx0 + leftWrap, dy0 - topLift);
+          } else {
+            ctx.moveTo(dx0, dy0 + capL);
+            ctx.lineTo(dx0, dy0 - topLift * 0.6);
+          }
+          ctx.quadraticCurveTo(dx0 + dw * 0.5, dy0 - topLift, rightAir ? dx1 - rightWrap : dx1, dy0 - (rightAir ? topLift : topLift * 0.6));
+          if (rightAir) {
+            ctx.quadraticCurveTo(dx1, dy0 - topLift, dx1, dy0 + capR + Math.round(dh * 0.05));
+          } else {
+            ctx.lineTo(dx1, dy0 + capR);
+          }
+          ctx.quadraticCurveTo(dx0 + dw * 0.5, dy0 + capMid, dx0, dy0 + capL + (leftAir ? Math.round(dh * 0.05) : 0));
+          ctx.closePath();
+          ctx.fill();
+
+          // Sunlit snow crest rim highlight
+          ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
+          ctx.lineWidth = Math.max(1, Math.round(dh * 0.06));
+          ctx.beginPath();
+          ctx.moveTo(dx0 + (leftAir ? leftWrap * 0.65 : 0), dy0 - topLift * 0.4);
+          ctx.quadraticCurveTo(dx0 + dw * 0.5, dy0 - topLift * 0.85, dx1 - (rightAir ? rightWrap * 0.65 : 0), dy0 - topLift * 0.4);
+          ctx.stroke();
+
+          // Subtle twinkling frost crystal glint on occasional snow tiles
+          if (((tx * 13 + ty * 7) % 7) === 0) {
+            const sparkle = 0.45 + 0.45 * Math.sin(time * 0.005 + tx * 1.9);
+            ctx.fillStyle = `rgba(255, 255, 255, ${sparkle.toFixed(2)})`;
+            const sx = dx0 + Math.round(dw * 0.45);
+            const sy = dy0 + Math.round(capMid * 0.35);
+            ctx.fillRect(sx - 1, sy, 3, 1);
+            ctx.fillRect(sx, sy - 1, 1, 3);
+          }
+        }
+
+        // Soft frosted bevel along vertical cliff walls so side drops look rounded & crisp
+        if (!aboveAir && (tFlag & TILE_FLAGS.T_SOLIDGROUND) !== 0) {
+          const sideW = Math.max(2, Math.round(dw * 0.10));
+          if (leftAir) {
+            ctx.fillStyle = 'rgba(224, 242, 254, 0.38)';
+            ctx.fillRect(dx0, dy0, sideW, dh);
+          }
+          if (rightAir) {
+            ctx.fillStyle = 'rgba(147, 197, 253, 0.32)';
+            ctx.fillRect(dx1 - sideW, dy0, sideW, dh);
+          }
+        }
+
+        // Tapered pointed icicles hanging ONLY under exposed floating ledges (never on solid dirt interiors)
+        if (belowAir && ((tx * 11 + ty * 5) % 2 === 0)) {
+          const icicleY = (tFlag & TILE_FLAGS.T_TOP) !== 0 && (tFlag & TILE_FLAGS.T_SOLIDGROUND) === 0
+            ? dy0 + Math.round(dh * 0.45)
+            : dy1 - 1;
+          const icicleCount = ((tx + ty) % 3 === 0) ? 2 : 1;
+          for (let ic = 0; ic < icicleCount; ic++) {
+            const ix = dx0 + Math.round(dw * (ic === 0 ? 0.28 : 0.72));
+            const iw = Math.max(2, Math.round(dw * 0.14));
+            const ih = Math.max(4, Math.round(dh * (ic === 0 ? 0.34 : 0.24)));
+            ctx.fillStyle = 'rgba(186, 230, 253, 0.86)';
+            ctx.beginPath();
+            ctx.moveTo(ix - iw * 0.5, icicleY);
+            ctx.lineTo(ix + iw * 0.5, icicleY);
+            ctx.lineTo(ix, icicleY + ih);
+            ctx.closePath();
+            ctx.fill();
+            ctx.fillStyle = 'rgba(255, 255, 255, 0.75)';
+            ctx.beginPath();
+            ctx.moveTo(ix - iw * 0.35, icicleY);
+            ctx.lineTo(ix, icicleY);
+            ctx.lineTo(ix, icicleY + ih * 0.85);
+            ctx.closePath();
+            ctx.fill();
+          }
         }
       }
     }
   }
 
-  // Cavern ceiling stalactites along top edge of Cave & Ice Cave maps
+  // Sculpted natural cavern ceiling arch & multi-scale stalactites along top edge of Cave & Ice Cave maps
   if (map.zoneTheme === 'cave' || map.zoneTheme === 'ice_cave') {
-    const stalHBase = Math.max(12, Math.round(ts * devScale * 0.9));
+    const isIceCave = map.zoneTheme === 'ice_cave';
+    const rockRimBase = Math.max(10, Math.round(ts * devScale * 0.55));
+    ctx.fillStyle = isIceCave ? '#0b2239' : '#181414';
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    for (let tx = startTx; tx <= endTx + 1; tx++) {
+      const x = Math.floor(tx * ts * devScale - devCamX);
+      const drop = rockRimBase + Math.round(Math.sin(tx * 1.15) * rockRimBase * 0.28 + Math.cos(tx * 2.4) * rockRimBase * 0.18);
+      ctx.lineTo(x, drop);
+    }
+    ctx.lineTo(Math.floor((endTx + 1) * ts * devScale - devCamX), 0);
+    ctx.closePath();
+    ctx.fill();
+
+    // Irregular tapered stalactites hanging seamlessly from the sculpted rock roof
     for (let tx = startTx; tx <= endTx; tx++) {
+      const h = tileHash(tx, 999, 7);
+      if (h < 0.28) continue;
       const dx0 = Math.floor(tx * ts * devScale - devCamX);
       const dw = Math.max(1, Math.floor((tx + 1) * ts * devScale - devCamX) - dx0);
-      const spikeH = stalHBase + ((tx * 17) % 3) * Math.max(4, Math.round(stalHBase * 0.32));
-      ctx.fillStyle = map.zoneTheme === 'ice_cave' ? 'rgba(12, 34, 58, 0.85)' : 'rgba(15, 16, 22, 0.88)';
+      const baseH = Math.max(10, Math.round(ts * devScale * (0.45 + h * 0.85)));
+      const cx = dx0 + dw * (0.35 + tileHash(tx, 999, 8) * 0.30);
+      const hw = Math.max(3, dw * (0.26 + tileHash(tx, 999, 9) * 0.24));
+      ctx.fillStyle = isIceCave ? '#103152' : '#261f1d';
       ctx.beginPath();
-      ctx.moveTo(dx0, 0);
-      ctx.lineTo(dx0 + dw, 0);
-      ctx.lineTo(dx0 + dw * 0.52, spikeH);
+      ctx.moveTo(cx - hw, 0);
+      ctx.lineTo(cx + hw, 0);
+      ctx.lineTo(cx, baseH);
       ctx.closePath();
       ctx.fill();
-      if (map.zoneTheme === 'ice_cave' && tx % 2 === 0) {
-        ctx.fillStyle = 'rgba(125, 211, 252, 0.35)';
-        ctx.beginPath();
-        ctx.moveTo(dx0 + dw * 0.25, 0);
-        ctx.lineTo(dx0 + dw * 0.52, 0);
-        ctx.lineTo(dx0 + dw * 0.52, spikeH * 0.85);
-        ctx.closePath();
-        ctx.fill();
-      }
+
+      ctx.fillStyle = isIceCave ? 'rgba(125, 211, 252, 0.36)' : 'rgba(182, 166, 148, 0.18)';
+      ctx.beginPath();
+      ctx.moveTo(cx - hw * 0.55, 0);
+      ctx.lineTo(cx, 0);
+      ctx.lineTo(cx, baseH * 0.88);
+      ctx.closePath();
+      ctx.fill();
     }
   }
   ctx.restore();
@@ -503,6 +1717,130 @@ export function renderGameWorld(
   ctx.scale(zoom, zoom);
   ctx.translate(-snapCamX, -snapCamY);
 
+  // 2b. Procedural cavern torches/braziers, crystal clusters & rock cairns anchored onto walkable cave stone paths
+  if (map.zoneTheme === 'cave' || map.zoneTheme === 'ice_cave') {
+    const isIceCave = map.zoneTheme === 'ice_cave';
+    for (let ty = startTy; ty <= endTy; ty++) {
+      for (let tx = startTx; tx <= endTx; tx++) {
+        const idx = ty * map.tmw + tx;
+        const flag = map.types[idx] ?? 0;
+        const isSolid = (flag & TILE_FLAGS.T_SOLIDGROUND) !== 0;
+        const isBridge = (flag & TILE_FLAGS.T_BRIDGE) !== 0;
+        if (!isSolid || isBridge) continue;
+        const above = ty > 0 ? map.types[(ty - 1) * map.tmw + tx] ?? 0 : 0;
+        if ((above & (TILE_FLAGS.T_TOP | TILE_FLAGS.T_SOLIDGROUND | TILE_FLAGS.T_WATERFLOW | TILE_FLAGS.T_WATERFALL | TILE_FLAGS.T_BRIDGE)) !== 0) {
+          continue;
+        }
+        const leftSolid = tx > 0 && (map.types[ty * map.tmw + tx - 1] & TILE_FLAGS.T_SOLIDGROUND) !== 0;
+        const rightSolid = tx + 1 < map.tmw && (map.types[ty * map.tmw + tx + 1] & TILE_FLAGS.T_SOLIDGROUND) !== 0;
+        if (!leftSolid || !rightSolid) continue;
+
+        const wx = tx * ts + ts * 0.5;
+        const wy = ty * ts;
+        const rHash = tileHash(tx, ty, 33);
+
+        // Glowing cave torch brazier (or ice crystal cluster in ice caves) every ~8–11 tiles
+        if (tx % 9 === 3 && rHash > 0.25) {
+          if (isIceCave) {
+            const pulse = 0.85 + 0.15 * Math.sin(time * 0.003 + tx * 1.1);
+            const g = ctx.createRadialGradient(wx, wy - 10, 2, wx, wy - 10, 34 * pulse);
+            g.addColorStop(0, 'rgba(125, 211, 252, 0.34)');
+            g.addColorStop(1, 'rgba(14, 165, 233, 0)');
+            ctx.fillStyle = g;
+            ctx.beginPath();
+            ctx.arc(wx, wy - 10, 34 * pulse, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Three faceted glowing ice crystals
+            ctx.fillStyle = '#38bdf8';
+            ctx.beginPath();
+            ctx.moveTo(wx - 6, wy);
+            ctx.lineTo(wx - 9, wy - 9);
+            ctx.lineTo(wx - 2, wy - 12);
+            ctx.lineTo(wx, wy);
+            ctx.closePath();
+            ctx.fill();
+
+            ctx.fillStyle = '#bae6fd';
+            ctx.beginPath();
+            ctx.moveTo(wx - 3, wy);
+            ctx.lineTo(wx, wy - 17);
+            ctx.lineTo(wx + 4, wy - 11);
+            ctx.lineTo(wx + 3, wy);
+            ctx.closePath();
+            ctx.fill();
+
+            ctx.fillStyle = '#7dd3fc';
+            ctx.beginPath();
+            ctx.moveTo(wx + 2, wy);
+            ctx.lineTo(wx + 7, wy - 10);
+            ctx.lineTo(wx + 9, wy - 2);
+            ctx.lineTo(wx + 6, wy);
+            ctx.closePath();
+            ctx.fill();
+          } else {
+            const flicker = 0.88 + 0.12 * Math.sin(time * 0.011 + tx * 2.3) + 0.06 * Math.cos(time * 0.019 + tx);
+            const g = ctx.createRadialGradient(wx, wy - 16, 2, wx, wy - 16, 46 * flicker);
+            g.addColorStop(0, 'rgba(251, 191, 36, 0.38)');
+            g.addColorStop(0.5, 'rgba(234, 88, 12, 0.14)');
+            g.addColorStop(1, 'rgba(20, 12, 10, 0)');
+            ctx.fillStyle = g;
+            ctx.beginPath();
+            ctx.arc(wx, wy - 16, 46 * flicker, 0, Math.PI * 2);
+            ctx.fill();
+
+            // Stone pedestal brazier + warm flickering flame
+            ctx.fillStyle = '#4e4640';
+            ctx.fillRect(wx - 4, wy - 5, 8, 5);
+            ctx.fillStyle = '#6f655c';
+            ctx.fillRect(wx - 2.5, wy - 13, 5, 8);
+            ctx.fillStyle = '#3b332e';
+            ctx.beginPath();
+            ctx.moveTo(wx - 6, wy - 15);
+            ctx.lineTo(wx + 6, wy - 15);
+            ctx.lineTo(wx + 4, wy - 11);
+            ctx.lineTo(wx - 4, wy - 11);
+            ctx.closePath();
+            ctx.fill();
+
+            const fH = 6.5 * flicker;
+            ctx.fillStyle = '#f97316';
+            ctx.beginPath();
+            ctx.moveTo(wx - 4, wy - 15);
+            ctx.quadraticCurveTo(wx, wy - 15 - fH * 1.4, wx + 4, wy - 15);
+            ctx.closePath();
+            ctx.fill();
+            ctx.fillStyle = '#fef08a';
+            ctx.beginPath();
+            ctx.moveTo(wx - 2, wy - 15);
+            ctx.quadraticCurveTo(wx, wy - 15 - fH, wx + 2, wy - 15);
+            ctx.closePath();
+            ctx.fill();
+          }
+        } else if (rHash > 0.87) {
+          // Small rocky stalagmite / weathered boulder resting on the stone walkway edge
+          const bw = 6 + tileHash(tx, ty, 35) * 6;
+          const bh = 5 + tileHash(tx, ty, 36) * 8;
+          ctx.fillStyle = isIceCave ? '#2f5878' : '#4a413b';
+          ctx.beginPath();
+          ctx.moveTo(wx - bw, wy);
+          ctx.lineTo(wx - bw * 0.35, wy - bh);
+          ctx.lineTo(wx + bw * 0.4, wy - bh * 0.72);
+          ctx.lineTo(wx + bw, wy);
+          ctx.closePath();
+          ctx.fill();
+          ctx.fillStyle = isIceCave ? '#bae6fd' : '#9c9082';
+          ctx.beginPath();
+          ctx.moveTo(wx - bw * 0.7, wy);
+          ctx.lineTo(wx - bw * 0.35, wy - bh);
+          ctx.lineTo(wx, wy);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+    }
+  }
+
   // 3. Waypoints (glowing portal arrows with destination names)
   const wptImg = getImage('/assets/ui/wpt0.png');
   for (const wp of map.waypoints) {
@@ -510,6 +1848,47 @@ export function renderGameWorld(
     const wy = (wp.minY + wp.maxY) / 2;
     const bob = Math.sin(time * 0.005) * 3;
     const destMeta = catalog.mapsMeta.find((m) => m.id === wp.targetMapId);
+    const voidDef = VOID_BOSS_BY_MAP_ID.get(wp.targetMapId);
+
+    if (voidDef) {
+      const isMonthly = voidDef.cycleType === 'monthly';
+      const pulse = 1 + Math.sin(time * 0.008) * 0.14;
+      const vg = ctx.createRadialGradient(wx, wy, 3, wx, wy, 34 * pulse);
+      vg.addColorStop(0, isMonthly ? 'rgba(232, 121, 249, 0.92)' : 'rgba(251, 146, 60, 0.92)');
+      vg.addColorStop(0.45, isMonthly ? 'rgba(126, 34, 206, 0.6)' : 'rgba(194, 65, 12, 0.55)');
+      vg.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = vg;
+      ctx.beginPath();
+      ctx.arc(wx, wy, 34 * pulse, 0, Math.PI * 2);
+      ctx.fill();
+
+      ctx.save();
+      ctx.translate(wx, wy);
+      ctx.rotate(time * 0.0025);
+      ctx.strokeStyle = isMonthly ? '#f0abfc' : '#fdba74';
+      ctx.lineWidth = 2;
+      ctx.setLineDash([7, 5]);
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 18, 25, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = isMonthly ? '#2e1065' : '#431407';
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 11, 18, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+
+      drawTag(
+        ctx,
+        wx,
+        wy - 30 + bob,
+        `✦ Khe Nứt: ${voidDef.name} (${isMonthly ? 'Tháng' : 'Tuần'})`,
+        isMonthly ? '#f5d0fe' : '#fed7aa',
+        isMonthly ? 'rgba(46, 16, 101, 0.92)' : 'rgba(67, 20, 7, 0.92)',
+        7.8,
+      );
+      continue;
+    }
 
     const rg = ctx.createRadialGradient(wx, wy, 2, wx, wy, 24);
     rg.addColorStop(0, 'rgba(255, 224, 120, 0.72)');
@@ -553,14 +1932,17 @@ export function renderGameWorld(
     const cf = Math.floor((time + npcSpawn.id * 290) / 550) % 2;
     drawPartAssembly(ctx, nx, ny, 1, cf, tpl.headId, tpl.bodyId, tpl.legId);
 
-    // Active quest indicator: ! (chưa nhận), ? xanh (xong mục tiêu, chờ trả), ? bạc (đang làm)
+    // Active quest indicator: ! (chưa nhận), ? xanh (xong mục tiêu, chờ trả), ? bạc (đang làm), or Nhiệm vụ ẩn ready over Kenshinto
     if (state.playerTask) {
       const activeQuest = getActiveQuestDef(state.playerTask.taskId);
-      if (isQuestNpcMatch(activeQuest, npcSpawn.id)) {
+      const hmState = getHiddenMotoState(state.playerTask.completedIds);
+      const mainMatch = isQuestNpcMatch(activeQuest, npcSpawn.id);
+      const hiddenReadyMatch = !mainMatch && npcSpawn.id === 6 && hmState.stage === 'ready';
+      if (mainMatch || hiddenReadyMatch) {
         const qBob = Math.sin(time * 0.007) * 2.5;
         const step = state.playerTask.step;
-        const mark = step === 0 ? '!' : '?';
-        const color = step === 0 ? '#facc15' : step === 2 ? '#4ade80' : '#cbd5e1';
+        const mark = hiddenReadyMatch ? '?' : step === 0 ? '!' : '?';
+        const color = hiddenReadyMatch ? '#e879f9' : step === 0 ? '#facc15' : step === 2 ? '#4ade80' : '#cbd5e1';
         ctx.font = 'bold 13px "Be Vietnam Pro", sans-serif';
         ctx.textAlign = 'center';
         ctx.fillStyle = color;
@@ -758,20 +2140,20 @@ export function renderGameWorld(
       const pulse = 0.85 + Math.sin(time * 0.006) * 0.15;
       const bossColor =
         mob.templateId === 140
-          ? { core: 'rgba(168,85,247,0.48)', rim: 'rgba(56,189,248,0.85)', spark: '#c084fc' } // Tử Lôi Diệu Thiên Long
+          ? { core: 'rgba(168,85,247,0.48)', rim: 'rgba(56,189,248,0.85)', spark: '#c084fc' } // Heo Rừng Chúa
           : mob.templateId === 141
-            ? { core: 'rgba(249,115,22,0.5)', rim: 'rgba(250,204,21,0.9)', spark: '#fb923c' } // Hỏa Kỳ Lân
+            ? { core: 'rgba(249,115,22,0.5)', rim: 'rgba(250,204,21,0.9)', spark: '#fb923c' } // Bọ Chúa Địa Ngục
             : mob.templateId === 166
-              ? { core: 'rgba(217,119,6,0.42)', rim: 'rgba(74,222,128,0.8)', spark: '#fcd34d' } // Sơn Tinh
+              ? { core: 'rgba(217,119,6,0.42)', rim: 'rgba(74,222,128,0.8)', spark: '#fcd34d' } // Bọ Cạp Vương
               : mob.templateId === 167
-                ? { core: 'rgba(14,165,233,0.45)', rim: 'rgba(103,232,249,0.88)', spark: '#38bdf8' } // Thủy Tinh
+                ? { core: 'rgba(14,165,233,0.45)', rim: 'rgba(103,232,249,0.88)', spark: '#38bdf8' } // Ốc Sên Chúa
                 : mob.templateId === 17
-                  ? { core: 'rgba(56,189,248,0.48)', rim: 'rgba(186,230,253,0.9)', spark: '#7dd3fc' } // Kiếm Quỷ Băng Giá
+                  ? { core: 'rgba(56,189,248,0.48)', rim: 'rgba(186,230,253,0.9)', spark: '#7dd3fc' } // Ninja Hắc Ám
                   : mob.templateId === 219
-                    ? { core: 'rgba(129,140,248,0.5)', rim: 'rgba(165,243,252,0.92)', spark: '#a5b4fc' } // Băng Ma Quỷ Vương
+                    ? { core: 'rgba(129,140,248,0.5)', rim: 'rgba(165,243,252,0.92)', spark: '#a5b4fc' } // Ma Dù Chúa
                     : mob.templateId === 7
                       ? { core: 'rgba(147,51,234,0.42)', rim: 'rgba(245,158,11,0.85)', spark: '#e879f9' } // Quỷ Nhãn Vương
-                      : { core: 'rgba(220,38,38,0.5)', rim: 'rgba(251,191,36,0.92)', spark: '#f87171' }; // Tướng giặc
+                      : { core: 'rgba(220,38,38,0.5)', rim: 'rgba(251,191,36,0.92)', spark: '#f87171' }; // Xà Vương Tím
 
       const radius = (isGrandBoss ? 50 : 38) * pulse;
       const aura = ctx.createRadialGradient(mx, my - 26, 6, mx, my - 26, radius);
@@ -804,7 +2186,7 @@ export function renderGameWorld(
         ctx.fill();
       }
       if (mob.templateId === 140) {
-        // Crackling lightning bolts around Tử Lôi Diệu Thiên Long
+        // Crackling lightning bolts around Heo Rừng Chúa
         ctx.strokeStyle = '#e0f2fe';
         ctx.lineWidth = 1.4;
         ctx.globalAlpha = 0.5 + 0.45 * Math.sin(time * 0.025);
@@ -824,16 +2206,55 @@ export function renderGameWorld(
 
     const walkFrames = getMobWalkFrames(mob.templateId, tpl.frames);
     const hurtFramePath = isHurt ? getMobHurtFrame(mob.templateId, tpl.frames) : null;
+    const activeMobAtk = findLatestMobAttackFx(state.fxList, mob.id, time);
+    const atkAge = activeMobAtk ? time - activeMobAtk.timestamp : 9999;
+    const atkDur = 320;
+    const isAttacking = Boolean(activeMobAtk && atkAge >= 0 && atkAge < atkDur);
+    const atkP = isAttacking ? atkAge / atkDur : 0;
+    const atkFramePath = isAttacking && atkP >= 0.18 && atkP <= 0.65
+      ? getMobAttackFrame(mob.templateId, tpl.frames)
+      : null;
     const frameIdx = Math.floor(time / frameInterval) % Math.max(1, walkFrames.length);
-    const framePath = hurtFramePath ?? walkFrames[frameIdx];
+    const framePath = hurtFramePath ?? atkFramePath ?? walkFrames[frameIdx];
     const frameImg = framePath ? getImage(framePath) : null;
     const scaleBoost = isGrandBoss ? 1.55 : isBoss ? 1.38 : 1;
     let drawH = 30 * scaleBoost;
 
+    // Lunge displacement: wind back briefly, burst forward toward target, settle smoothly
+    let lungeX = 0;
+    let lungeY = 0;
+    let atkScaleX = 1;
+    let atkScaleY = 1;
+    if (isAttacking) {
+      const atkDir = (activeMobAtk!.dir ?? mob.dir) >= 0 ? 1 : -1;
+      const reach = isGrandBoss ? 22 : isBoss ? 17 : 12;
+      if (atkP < 0.22) {
+        const w = atkP / 0.22;
+        lungeX = -atkDir * reach * 0.28 * Math.sin(w * Math.PI * 0.5);
+        atkScaleX = 1 - 0.08 * w;
+        atkScaleY = 1 + 0.07 * w;
+      } else if (atkP < 0.54) {
+        const s = (atkP - 0.22) / 0.32;
+        const ease = 1 - Math.pow(1 - s, 2.2);
+        lungeX = atkDir * reach * (-0.28 + 1.28 * ease);
+        lungeY = -Math.sin(s * Math.PI) * (tpl.flying ? 3 : isBoss ? 8 : 5);
+        atkScaleX = 1 + 0.1 * Math.sin(s * Math.PI);
+        atkScaleY = 1 - 0.06 * Math.sin(s * Math.PI);
+      } else {
+        const r = (atkP - 0.54) / 0.46;
+        lungeX = atkDir * reach * (1 - r);
+        atkScaleX = 1 + 0.04 * (1 - r);
+        atkScaleY = 1 - 0.03 * (1 - r);
+      }
+    }
+
     ctx.save();
     const shakeX = isHurt ? Math.sin(time * 0.09) * 2.5 : 0;
-    ctx.translate(mx + shakeX, my);
-    if (shouldFlipMobSprite(mob.templateId, mob.dir)) ctx.scale(-1, 1);
+    ctx.translate(mx + shakeX + lungeX, my + lungeY);
+    ctx.scale(
+      (shouldFlipMobSprite(mob.templateId, mob.dir) ? -1 : 1) * atkScaleX,
+      atkScaleY,
+    );
 
     if (frameImg) {
       // Monster frames are x4 PNGs; bosses render noticeably larger & more imposing
@@ -841,17 +2262,73 @@ export function renderGameWorld(
       const natH = frameImg.naturalHeight;
       const maxBaseH = isBoss ? 72 : 58;
       drawH = Math.min(maxBaseH, Math.max(20, natH / (isBoss ? 2.6 : 3.4))) * (isBoss ? 1.15 : 1);
-      const dw = drawH * (natW / Math.max(1, natH));
+      const dw = Math.round(drawH * (natW / Math.max(1, natH)));
+      const dhInt = Math.round(drawH);
       if (isHurt) {
         ctx.globalAlpha = 0.78;
       }
-      ctx.drawImage(frameImg, -dw / 2, -drawH, dw, drawH);
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(frameImg, -Math.round(dw / 2), -dhInt, dw, dhInt);
       ctx.globalAlpha = 1;
     } else {
       ctx.fillStyle = isHurt ? '#ffffff' : '#b91c1c';
       ctx.fillRect(-10, -24, 20, 24);
     }
     ctx.restore();
+
+    // Status overlays (Frozen / Stunned / Burned) synced to server epoch timestamps
+    const isFrozen = Boolean(mob.frozenUntil && mob.frozenUntil > nowEpoch);
+    const isStunned = Boolean(mob.stunnedUntil && mob.stunnedUntil > nowEpoch);
+    const isBurning = Boolean(mob.burnUntil && mob.burnUntil > nowEpoch);
+
+    if (isFrozen) {
+      ctx.save();
+      ctx.translate(mx, my);
+      ctx.fillStyle = 'rgba(125, 211, 252, 0.34)';
+      ctx.strokeStyle = '#bae6fd';
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.moveTo(-12, 0);
+      ctx.lineTo(-14, -drawH * 0.55);
+      ctx.lineTo(-4, -drawH * 0.95);
+      ctx.lineTo(7, -drawH * 0.88);
+      ctx.lineTo(14, -drawH * 0.45);
+      ctx.lineTo(11, 0);
+      ctx.closePath();
+      ctx.fill();
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    if (isBurning) {
+      ctx.save();
+      for (let fi = 0; fi < 4; fi++) {
+        const fp = ((time * 0.003 + fi * 0.25) % 1 + 1) % 1;
+        const fx = mx + Math.sin(time * 0.01 + fi * 1.9) * 9;
+        const fy = my - 6 - fp * (drawH * 0.85);
+        ctx.globalAlpha = (1 - fp) * 0.9;
+        ctx.fillStyle = fi % 2 === 0 ? '#fb923c' : '#fde047';
+        ctx.beginPath();
+        ctx.arc(fx, fy, 2.5 * (1 - fp * 0.4), 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    if (isStunned) {
+      ctx.save();
+      for (let si = 0; si < 3; si++) {
+        const ang = time * 0.008 + (si * Math.PI * 2) / 3;
+        const sx = mx + Math.cos(ang) * 11;
+        const sy = my - drawH - 3 + Math.sin(ang) * 3.5;
+        ctx.fillStyle = '#fde047';
+        ctx.beginPath();
+        ctx.arc(sx, sy, 2.1, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
 
     if (isSelected) {
       const ab = Math.sin(time * 0.01) * 3;
@@ -861,23 +2338,28 @@ export function renderGameWorld(
       }
     }
 
-    const barW = isGrandBoss ? 72 : isBoss ? 56 : 30;
-    const barY = my - drawH - 10;
+    const barW = isGrandBoss ? 68 : isBoss ? 52 : 28;
+    const barY = my - drawH - 9;
+    const barH = isBoss ? 4.2 : 2.8;
     const pct = Math.max(0, Math.min(1, mob.hp / Math.max(1, mob.maxHp)));
-    ctx.fillStyle = 'rgba(0,0,0,0.8)';
-    ctx.fillRect(mx - barW / 2 - 1, barY - 1, barW + 2, isBoss ? 6.5 : 5);
+    ctx.fillStyle = 'rgba(10, 8, 6, 0.84)';
+    ctx.beginPath();
+    ctx.roundRect(mx - barW / 2 - 0.8, barY - 0.8, barW + 1.6, barH + 1.6, 1.5);
+    ctx.fill();
     ctx.fillStyle = isGrandBoss ? '#ef4444' : isBoss ? '#f59e0b' : '#ef4444';
-    ctx.fillRect(mx - barW / 2, barY, barW * pct, isBoss ? 4.5 : 3);
+    if (pct > 0) {
+      ctx.fillRect(mx - barW / 2, barY, barW * pct, barH);
+    }
 
     const starPrefix = isGrandBoss ? '★★ ' : isBoss ? '★ ' : '';
     drawTag(
       ctx,
       mx,
-      barY - 6,
+      barY - 4.5,
       `${starPrefix}${tpl.name} Lv.${mob.level}`,
-      isGrandBoss ? '#fde047' : isBoss ? '#fbbf24' : '#ffffff',
-      isBoss ? 'rgba(42, 12, 12, 0.86)' : 'rgba(18, 12, 8, 0.74)',
-      isBoss ? 8 : 7,
+      isGrandBoss ? '#fde047' : isBoss ? '#fbbf24' : '#f8fafc',
+      isBoss ? 'rgba(42, 12, 12, 0.84)' : 'rgba(15, 10, 8, 0.68)',
+      isGrandBoss ? 6.6 : isBoss ? 6.0 : 5.3,
     );
   }
 
@@ -944,6 +2426,8 @@ export function renderGameWorld(
       if (frameImg) {
         const drawH = Math.min(58, Math.max(20, frameImg.naturalHeight / 3.4)) * scaleBoost;
         const dw = drawH * (frameImg.naturalWidth / Math.max(1, frameImg.naturalHeight));
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = 'high';
         ctx.drawImage(frameImg, -dw / 2, -drawH, dw, drawH);
       }
       ctx.restore();
@@ -973,7 +2457,7 @@ export function renderGameWorld(
   );
   for (const pl of orderedPlayers) {
     const activeSkillFx = findLatestPlayerSkillFx(state.fxList, pl.id, time);
-    drawAuthenticPlayer(ctx, pl, pl.id === state.selfId, time, catalog, activeSkillFx);
+    drawAuthenticPlayer(ctx, pl, pl.id === state.selfId, time, nowEpoch, catalog, activeSkillFx);
     const bubble = state.bubbles.get(pl.id);
     if (bubble && time < bubble.until) {
       drawSpeechBubble(ctx, pl.x, pl.y - 62, bubble.text);
@@ -985,6 +2469,8 @@ export function renderGameWorld(
     const age = time - fx.timestamp;
     if (fx.kind === 'skill') {
       drawSkillFx(ctx, fx, age, state.players);
+    } else if (fx.kind === 'mob_attack') {
+      drawMobAttackFx(ctx, fx, age);
     } else if (fx.kind === 'boss_defeat') {
       const p = Math.min(1, age / 2400);
       const isCrimson = fx.text === 'red' || (fx.classId ?? 1) >= 2;
@@ -1186,10 +2672,17 @@ export function renderGameWorld(
     ctx.restore();
   }
 
-  if (map.zoneTheme === 'snow' || map.zoneTheme === 'ice_cave' || map.zoneTheme === 'cave') {
+  if (map.zoneTheme === 'snow' || map.zoneTheme === 'ice_cave' || map.zoneTheme === 'cave' || map.bgID === 5 || map.bgID === 1) {
     const worldW = map.tmw * map.tileSize;
     const worldH = map.tmh * map.tileSize;
-    const count = map.zoneTheme === 'snow' ? 36 : map.zoneTheme === 'ice_cave' ? 24 : 18;
+    const count =
+      map.zoneTheme === 'snow'
+        ? 68
+        : map.zoneTheme === 'ice_cave'
+          ? 28
+          : map.bgID === 5 || map.bgID === 1
+            ? 24
+            : 18;
     ctx.save();
     for (let i = 0; i < count; i++) {
       const seed = i * 131.7 + 19;
@@ -1200,20 +2693,67 @@ export function renderGameWorld(
         ctx.globalAlpha = 0.18 + 0.25 * Math.abs(Math.sin(time * 0.0025 + i));
         ctx.fillStyle = i % 3 === 0 ? '#fde68a' : '#94a3b8';
         ctx.fillRect(px, py, s, s);
+      } else if (map.zoneTheme !== 'snow' && map.zoneTheme !== 'ice_cave') {
+        // Frontier Misty Forest (bgID 5) glowing wisps & Blood Marsh (bgID 1) rising embers
+        const px = ((seed * 15.9 + Math.sin(time * 0.0014 + i) * 18) % worldW + worldW) % worldW;
+        const py = ((seed * 11.3 - time * (map.bgID === 1 ? 0.014 : 0.008)) % worldH + worldH) % worldH;
+        const r = 1.1 + (i % 2) * 0.6;
+        ctx.globalAlpha = 0.22 + 0.42 * Math.abs(Math.sin(time * 0.003 + i * 1.4));
+        ctx.fillStyle = map.bgID === 1 ? (i % 2 === 0 ? '#fb923c' : '#fca5a5') : (i % 2 === 0 ? '#a7f3d0' : '#bae6fd');
+        ctx.beginPath();
+        ctx.arc(px, py, r, 0, Math.PI * 2);
+        ctx.fill();
       } else {
-        const windDrift = map.zoneTheme === 'snow' ? 0.018 : 0.006;
-        const fallSpeed = map.zoneTheme === 'snow' ? 0.028 + (i % 4) * 0.006 : 0.018 + (i % 3) * 0.005;
-        const px = ((seed * 19.7 + time * windDrift + Math.sin(time * 0.0018 + i) * 12) % worldW + worldW) % worldW;
+        const isSnowMap = map.zoneTheme === 'snow';
+        const depthTier = i % 3; // 0 = far tiny flake, 1 = mid flake, 2 = near soft glowing flake
+        const windDrift = isSnowMap ? 0.012 + depthTier * 0.008 : 0.006;
+        const fallSpeed = isSnowMap
+          ? 0.018 + depthTier * 0.011 + (i % 4) * 0.003
+          : 0.018 + (i % 3) * 0.005;
+        const px = ((seed * 19.7 + time * windDrift + Math.sin(time * 0.0016 + i) * (8 + depthTier * 4)) % worldW + worldW) % worldW;
         const py = ((seed * 13.1 + time * fallSpeed) % worldH + worldH) % worldH;
-        const s = map.zoneTheme === 'snow' ? 2.0 + (i % 3) * 0.9 : 1.8 + (i % 2) * 0.8;
-        ctx.globalAlpha = map.zoneTheme === 'snow' ? 0.45 + 0.35 * Math.abs(Math.sin(time * 0.002 + i)) : 0.35 + 0.35 * Math.abs(Math.sin(time * 0.003 + i));
-        ctx.fillStyle = map.zoneTheme === 'ice_cave' ? '#bae6fd' : '#ffffff';
-        ctx.fillRect(px, py, s, s);
+        const r = isSnowMap ? 0.9 + depthTier * 0.65 : 1.0 + (i % 2) * 0.5;
+        ctx.globalAlpha = isSnowMap
+          ? (0.35 + depthTier * 0.18) * (0.7 + 0.3 * Math.sin(time * 0.0024 + i))
+          : 0.35 + 0.35 * Math.abs(Math.sin(time * 0.003 + i));
+        ctx.fillStyle = map.zoneTheme === 'ice_cave' ? '#bae6fd' : depthTier === 0 ? '#e0f2fe' : '#ffffff';
+        ctx.beginPath();
+        ctx.arc(px, py, r, 0, Math.PI * 2);
+        ctx.fill();
       }
     }
     ctx.restore();
   }
 
+  ctx.restore();
+
+  // 10. Subtle screen-space atmospheric vignette to frame every map with crisp depth
+  ctx.save();
+  const vigAlpha = map.isBossArena
+    ? 0.32
+    : map.zoneTheme === 'cave' || map.zoneTheme === 'ice_cave'
+      ? 0.36
+      : map.bgID === 5
+        ? 0.24
+        : 0.14;
+  const maxR = Math.hypot(viewW, viewH) * 0.56;
+  const vig = ctx.createRadialGradient(
+    viewW * 0.5,
+    viewH * 0.48,
+    Math.min(viewW, viewH) * 0.34,
+    viewW * 0.5,
+    viewH * 0.5,
+    maxR,
+  );
+  vig.addColorStop(0, 'rgba(0, 0, 0, 0)');
+  vig.addColorStop(
+    1,
+    map.zoneTheme === 'ice_cave'
+      ? `rgba(4, 18, 34, ${vigAlpha})`
+      : `rgba(8, 6, 4, ${vigAlpha})`,
+  );
+  ctx.fillStyle = vig;
+  ctx.fillRect(0, 0, viewW, viewH);
   ctx.restore();
 }
 
@@ -1235,6 +2775,253 @@ function findLatestPlayerSkillFx(
     }
   }
   return latest;
+}
+
+function findLatestMobAttackFx(
+  fxList: ActiveFx[],
+  mobId: string,
+  time: number,
+): ActiveFx | null {
+  for (let i = fxList.length - 1; i >= 0; i--) {
+    const fx = fxList[i];
+    if (fx.kind === 'mob_attack' && fx.playerId === mobId && time - fx.timestamp >= 0) {
+      return fx;
+    }
+  }
+  return null;
+}
+
+function drawMobAttackFx(ctx: CanvasRenderingContext2D, fx: ActiveFx, age: number): void {
+  const dur = 420;
+  if (age < 0 || age > dur) return;
+  const p = Math.min(1, age / dur);
+  const templateId = fx.skillId ?? 0;
+  const levelBoss = fx.classId ?? 0;
+  const isBoss = levelBoss > 0;
+  const isGrandBoss = levelBoss >= 2;
+  const dir = (fx.dir ?? 1) >= 0 ? 1 : -1;
+  const sx = fx.startX;
+  const sy = fx.startY - (isBoss ? 26 : 16);
+  const tx = fx.targetX ?? sx + dir * 28;
+  const ty = (fx.targetY ?? fx.startY) - 20;
+  const isHit = fx.text !== 'miss' && fx.text !== 'decoy';
+  const ang = Math.atan2(ty - sy, tx - sx);
+
+  // Pick crisp creature-appropriate palette
+  const palette =
+    templateId === 140
+      ? { main: '#c084fc', edge: '#38bdf8', core: '#f3e8ff' } // Heo Rừng Chúa (lightning)
+      : templateId === 141
+        ? { main: '#fb923c', edge: '#facc15', core: '#fff7ed' } // Bọ Chúa Địa Ngục (magma)
+        : templateId === 166
+          ? { main: '#ef4444', edge: '#f59e0b', core: '#fef2f2' } // Bọ Cạp Vương (venom crimson)
+          : templateId === 167
+            ? { main: '#38bdf8', edge: '#67e8f9', core: '#f0f9ff' } // Ốc Sên Chúa (tidal)
+            : templateId === 218
+              ? { main: '#a855f7', edge: '#4ade80', core: '#faf5ff' } // Xà Vương Tím (toxic viper)
+              : templateId === 219
+                ? { main: '#7dd3fc', edge: '#e0f2fe', core: '#ffffff' } // Ma Dù Chúa (frost)
+                : templateId === 17
+                  ? isBoss
+                    ? { main: '#38bdf8', edge: '#bae6fd', core: '#f0f9ff' }
+                    : { main: '#f87171', edge: '#fca5a5', core: '#ffffff' }
+                  : templateId === 21
+                    ? { main: '#e2e8f0', edge: '#cbd5e1', core: '#ffffff' }
+                    : templateId === 14
+                      ? { main: '#fb923c', edge: '#fde047', core: '#fff7ed' }
+                      : templateId === 10
+                        ? { main: '#facc15', edge: '#fef08a', core: '#ffffff' }
+                        : templateId === 16 || templateId === 20
+                          ? { main: '#f87171', edge: '#fb923c', core: '#fff1f2' }
+                          : templateId === 54
+                            ? { main: '#ef4444', edge: '#facc15', core: '#fff7ed' }
+                            : templateId === 8 || templateId === 19
+                              ? { main: '#38bdf8', edge: '#bae6fd', core: '#f0f9ff' }
+                              : templateId === 7 || templateId === 6
+                                ? { main: '#c084fc', edge: '#f472b6', core: '#faf5ff' }
+                                : { main: '#fbbf24', edge: '#fde68a', core: '#ffffff' };
+
+  const isBlade = templateId === 17 || templateId === 21 || templateId === 219;
+  const isClaw = templateId === 16 || templateId === 20 || templateId === 54 || templateId === 15 || templateId === 11 || templateId === 18 || templateId === 6 || templateId === 166 || templateId === 218;
+  const isDart = templateId === 8 || templateId === 10 || templateId === 13 || templateId === 14 || templateId === 19;
+
+  ctx.save();
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  // 1. Directional strike arc / claw / projectile
+  if (isDart) {
+    const flyP = Math.min(1, p / 0.55);
+    const px = sx + (tx - sx) * flyP;
+    const py = sy + (ty - sy) * flyP;
+    const alpha = p < 0.62 ? 1 : Math.max(0, 1 - (p - 0.62) / 0.38);
+    ctx.globalAlpha = alpha;
+    ctx.save();
+    ctx.translate(px, py);
+    ctx.rotate(ang);
+    const len = isBoss ? 22 : 13;
+    const trail = ctx.createLinearGradient(-len * 1.4, 0, len * 0.6, 0);
+    trail.addColorStop(0, 'rgba(255,255,255,0)');
+    trail.addColorStop(0.6, palette.edge);
+    trail.addColorStop(1, palette.core);
+    ctx.strokeStyle = trail;
+    ctx.lineWidth = isBoss ? 5 : 3.2;
+    ctx.beginPath();
+    ctx.moveTo(-len * 1.4, 0);
+    ctx.lineTo(len * 0.5, 0);
+    ctx.stroke();
+    // Sharp tip
+    ctx.fillStyle = palette.core;
+    ctx.beginPath();
+    ctx.moveTo(len * 0.7, 0);
+    ctx.lineTo(len * 0.1, -3);
+    ctx.lineTo(len * 0.1, 3);
+    ctx.closePath();
+    ctx.fill();
+    ctx.restore();
+  } else if (isBlade) {
+    const slashP = Math.min(1, p / 0.58);
+    const alpha = Math.sin(Math.min(1, p / 0.78) * Math.PI);
+    ctx.globalAlpha = Math.max(0, alpha);
+    const r = (isGrandBoss ? 36 : isBoss ? 28 : 19) * (0.78 + slashP * 0.32);
+    const cx = tx - dir * 4;
+    const cy = ty;
+    ctx.save();
+    ctx.translate(cx, cy);
+    ctx.scale(dir, 1);
+    const startA = -1.25 + slashP * 0.25;
+    const endA = 0.85 + slashP * 0.35;
+    ctx.strokeStyle = palette.main;
+    ctx.lineWidth = (isBoss ? 7.5 : 5) * (1 - slashP * 0.45);
+    ctx.beginPath();
+    ctx.arc(-6, 2, r, startA, endA);
+    ctx.stroke();
+    ctx.strokeStyle = palette.core;
+    ctx.lineWidth = (isBoss ? 3.2 : 2.1) * (1 - slashP * 0.5);
+    ctx.beginPath();
+    ctx.arc(-5, 2, r - 1, startA + 0.12, endA - 0.12);
+    ctx.stroke();
+    ctx.restore();
+  } else if (isClaw) {
+    const clawP = Math.min(1, p / 0.65);
+    const alpha = p < 0.2 ? p / 0.2 : Math.max(0, 1 - (p - 0.2) / 0.6);
+    ctx.globalAlpha = alpha;
+    const span = isBoss ? 26 : 16;
+    ctx.save();
+    ctx.translate(tx, ty);
+    ctx.scale(dir, 1);
+    for (let i = -1; i <= 1; i++) {
+      const offY = i * (isBoss ? 7 : 5);
+      const x1 = -span * 0.55;
+      const y1 = offY - span * 0.48;
+      const x2 = x1 + span * 1.15 * clawP;
+      const y2 = y1 + span * 0.96 * clawP;
+      ctx.strokeStyle = i === 0 ? palette.core : palette.main;
+      ctx.lineWidth = (i === 0 ? 3.1 : 2.2) * (isBoss ? 1.35 : 1) * (1 - clawP * 0.35);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  } else {
+    // Bite / lunge / shockwave smear arc
+    const lungeP = Math.min(1, p / 0.6);
+    const alpha = p < 0.2 ? p / 0.2 : Math.max(0, 1 - (p - 0.2) / 0.55);
+    ctx.globalAlpha = alpha;
+    const midX = sx + (tx - sx) * (0.35 + lungeP * 0.65);
+    const midY = sy + (ty - sy) * (0.35 + lungeP * 0.65);
+    ctx.save();
+    ctx.translate(midX, midY);
+    ctx.rotate(ang);
+    ctx.strokeStyle = palette.main;
+    ctx.lineWidth = (isBoss ? 5.5 : 3.2) * (1 - lungeP * 0.35);
+    ctx.beginPath();
+    ctx.arc(-4, 0, isBoss ? 18 : 11, -0.95, 0.95);
+    ctx.stroke();
+    ctx.strokeStyle = palette.core;
+    ctx.lineWidth = (isBoss ? 2.4 : 1.5) * (1 - lungeP * 0.4);
+    ctx.beginPath();
+    ctx.arc(-2, 0, isBoss ? 15 : 9, -0.7, 0.7);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // 2. Boss special elemental ground shockwave / lightning bolt
+  if (isBoss && p > 0.14 && p < 0.92) {
+    const bp = (p - 0.14) / 0.78;
+    const bAlpha = Math.max(0, 1 - bp);
+    ctx.save();
+    ctx.globalAlpha = bAlpha * 0.85;
+    ctx.strokeStyle = palette.edge;
+    ctx.lineWidth = isGrandBoss ? 2.6 : 1.8;
+    ctx.beginPath();
+    ctx.ellipse(tx, (fx.targetY ?? ty + 20) - 2, (16 + bp * (isGrandBoss ? 36 : 26)), (4.5 + bp * 9), 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    if (templateId === 140) {
+      // Lightning strike from above onto target
+      ctx.strokeStyle = '#f8fafc';
+      ctx.lineWidth = 2.4 * bAlpha + 0.6;
+      ctx.beginPath();
+      ctx.moveTo(tx + 8, ty - 68);
+      ctx.lineTo(tx - 6, ty - 42);
+      ctx.lineTo(tx + 7, ty - 22);
+      ctx.lineTo(tx, ty + 6);
+      ctx.stroke();
+    } else if (templateId === 141 || templateId === 166 || templateId === 167 || templateId === 218 || templateId === 219) {
+      // Elemental shards/droplets bursting outward
+      for (let i = 0; i < 6; i++) {
+        const a = (i / 6) * Math.PI * 2 + 0.4;
+        const dist = 6 + bp * 26;
+        ctx.fillStyle = i % 2 === 0 ? palette.main : palette.edge;
+        ctx.beginPath();
+        ctx.arc(tx + Math.cos(a) * dist, ty + Math.sin(a) * dist * 0.65 - bp * 6, (2.8 - bp * 1.4), 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
+    ctx.restore();
+  }
+
+  // 3. Impact spark burst directly on the target player
+  if (p >= 0.24 && p <= 0.88) {
+    const ip = (p - 0.24) / 0.64;
+    const iAlpha = Math.max(0, 1 - ip);
+    ctx.save();
+    ctx.globalAlpha = iAlpha;
+    if (isHit) {
+      // Soft hit flash ring
+      ctx.strokeStyle = palette.main;
+      ctx.lineWidth = (isBoss ? 3.2 : 2.1) * (1 - ip * 0.6);
+      ctx.beginPath();
+      ctx.arc(tx, ty, (isBoss ? 8 : 5) + ip * (isBoss ? 22 : 14), 0, Math.PI * 2);
+      ctx.stroke();
+
+      // Radiating impact sparks
+      const sparks = isBoss ? 7 : 5;
+      for (let si = 0; si < sparks; si++) {
+        const sa = ang + ((si - (sparks - 1) / 2) * 0.52);
+        const r1 = 3 + ip * 7;
+        const r2 = r1 + (isBoss ? 11 : 7) * (1 - ip * 0.4);
+        ctx.strokeStyle = si % 2 === 0 ? palette.core : palette.edge;
+        ctx.lineWidth = isBoss ? 2.1 : 1.5;
+        ctx.beginPath();
+        ctx.moveTo(tx + Math.cos(sa) * r1, ty + Math.sin(sa) * r1);
+        ctx.lineTo(tx + Math.cos(sa) * r2, ty + Math.sin(sa) * r2);
+        ctx.stroke();
+      }
+    } else {
+      // Subtle dodge/decoy puff ring
+      ctx.strokeStyle = 'rgba(226, 232, 240, 0.7)';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(tx, ty, 5 + ip * 11, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  ctx.restore();
 }
 
 function getUpgradeAuraColor(upgrade: number): string | null {
@@ -1530,12 +3317,13 @@ function drawPartAssembly(
     if (pi && pi.id > 0) {
       const img = getPartImage(pi.id);
       if (img) {
-        const w = img.naturalWidth / 2;
-        const h = img.naturalHeight / 2;
+        const w = Math.max(1, Math.round(img.naturalWidth / 2));
+        const h = Math.max(1, Math.round(img.naturalHeight / 2));
         const auraColor = getUpgradeAuraColor(weaponUpgrade);
         const pulse = auraColor ? 0.5 + 0.3 * Math.sin(time * 0.008) : 0;
 
         ctx.save();
+        ctx.imageSmoothingEnabled = false;
         if (auraColor) {
           // Lightweight additive glow ring avoids heavy shadowBlur artifacts on mobile Safari
           ctx.globalAlpha = pulse * 0.45;
@@ -1569,10 +3357,15 @@ function drawPartAssembly(
   ];
 
   let drewAny = false;
+  ctx.save();
+  ctx.imageSmoothingEnabled = false;
   for (const { slot, part } of layers) {
     const ci = frame[slot];
     const pIdx = ci[0];
-    const pi = part.pi[pIdx] ?? part.pi[1] ?? part.pi[0];
+    let pi = part.pi[pIdx];
+    if (!pi || pi.id <= 0) {
+      pi = part.pi[1] ?? part.pi.find((item) => item && item.id > 0) ?? part.pi[0];
+    }
     if (!pi || pi.id <= 0) continue;
     const rawImg = getPartImage(pi.id);
     if (!rawImg) continue;
@@ -1580,29 +3373,29 @@ function drawPartAssembly(
       slot === 0 && bossAura ? getTintedHeadImage(rawImg, pi.id, bossAura) : rawImg;
 
     // public/assets/parts/*.png are x2 sprites -> divide by 2 to match x1 CharInfo offsets!
-    const w = rawImg.naturalWidth / 2;
-    const h = rawImg.naturalHeight / 2;
+    const w = Math.max(1, Math.round(rawImg.naturalWidth / 2));
+    const h = Math.max(1, Math.round(rawImg.naturalHeight / 2));
 
     const rawMaskImg = slot === 0 && maskIconId > 0 ? getImage(getIconUrl(maskIconId)) : null;
     const maskImg = rawMaskImg ? getCutoutMaskImage(rawMaskImg, maskIconId) : null;
     const maskW = 12;
     const maskH = 8;
-    const maskLocalX = w - 13.6;
-    const maskLocalY = h - 10.8;
+    const maskLocalX = Math.round(w - 13.6);
+    const maskLocalY = Math.round(h - 10.8);
 
     if (dir >= 0) {
-      const dx = x + ci[1] + pi.dx;
-      const dy = y - ci[2] + pi.dy;
-      ctx.drawImage(img, Math.round(dx), Math.round(dy), w, h);
+      const dx = Math.round(x + ci[1] + pi.dx);
+      const dy = Math.round(y - ci[2] + pi.dy);
+      ctx.drawImage(img, dx, dy, w, h);
       if (maskImg) {
         ctx.drawImage(maskImg, dx + maskLocalX, dy + maskLocalY, maskW, maskH);
       }
     } else {
       // Exact mirror of unity/Char.cs transform=2, anchor=24 (TOP|RIGHT)
-      const anchorX = x - ci[1] - pi.dx;
-      const anchorY = y - ci[2] + pi.dy;
+      const anchorX = Math.round(x - ci[1] - pi.dx);
+      const anchorY = Math.round(y - ci[2] + pi.dy);
       ctx.save();
-      ctx.translate(Math.round(anchorX), Math.round(anchorY));
+      ctx.translate(anchorX, anchorY);
       ctx.scale(-1, 1);
       ctx.drawImage(img, 0, 0, w, h);
       if (maskImg) {
@@ -1612,8 +3405,268 @@ function drawPartAssembly(
     }
     drewAny = true;
   }
+  ctx.restore();
 
   return drewAny;
+}
+
+function drawMotoWheel(ctx: CanvasRenderingContext2D, cx: number, cy: number, spin: number): void {
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(spin);
+
+  // Outer rubber tire
+  ctx.fillStyle = '#14151a';
+  ctx.beginPath();
+  ctx.arc(0, 0, 7.2, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.strokeStyle = '#2e333f';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  // Gold/crimson alloy rim
+  ctx.strokeStyle = '#f59e0b';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.arc(0, 0, 4.4, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Spinning spokes
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 1.1;
+  for (let i = 0; i < 3; i++) {
+    const a = (i * Math.PI) / 3;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a) * -4.2, Math.sin(a) * -4.2);
+    ctx.lineTo(Math.cos(a) * 4.2, Math.sin(a) * 4.2);
+    ctx.stroke();
+  }
+
+  // Center brake hub
+  ctx.fillStyle = '#fde047';
+  ctx.beginPath();
+  ctx.arc(0, 0, 1.8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function drawMotoMount(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  dir: number,
+  vx: number,
+  vy: number,
+  state: PublicPlayerState['state'],
+  time: number,
+  isStealthed: boolean,
+  isSelf: boolean,
+): void {
+  const moving = state === 'run' || Math.abs(vx) > 25;
+  const wheelieTilt = vy < -45 ? -0.14 : moving ? -0.045 : 0;
+  const rumble = Math.sin(time * (moving ? 0.055 : 0.025)) * (moving ? 0.55 : 0.25);
+  const wheelSpin = (x * 0.14 * (dir >= 0 ? 1 : -1)) + (moving ? time * 0.015 : 0);
+
+  ctx.save();
+  if (isStealthed) {
+    ctx.globalAlpha = isSelf ? 0.52 : 0.22;
+  }
+
+  // Speed wind streaks behind the motorcycle when riding fast
+  if (moving) {
+    ctx.save();
+    for (let s = 0; s < 3; s++) {
+      const offset = ((time * 0.16 + s * 11) % 24);
+      const sx = x - dir * (18 + offset);
+      const sy = y - 5 - s * 5.5;
+      const len = 10 + (s % 2) * 5;
+      ctx.strokeStyle = s === 1 ? 'rgba(251, 146, 60, 0.55)' : 'rgba(226, 232, 240, 0.42)';
+      ctx.lineWidth = 1.3;
+      ctx.beginPath();
+      ctx.moveTo(sx, sy);
+      ctx.lineTo(sx - dir * len, sy);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  ctx.translate(Math.round(x), Math.round(y + rumble));
+  ctx.scale(dir >= 0 ? 1 : -1, 1);
+  ctx.rotate(wheelieTilt);
+
+  // Rear & Front wheels sitting on ground (y = 0 -> wheel center at -7.2)
+  drawMotoWheel(ctx, -12, -7.2, wheelSpin);
+  drawMotoWheel(ctx, 13, -7.2, wheelSpin);
+
+  // Exhaust flame burst
+  const flameScale = moving ? 1.15 + 0.35 * Math.sin(time * 0.06) : 0.45 + 0.15 * Math.sin(time * 0.03);
+  ctx.save();
+  const flameGrad = ctx.createLinearGradient(-19, -8, -19 - 11 * flameScale, -8);
+  flameGrad.addColorStop(0, '#fef08a');
+  flameGrad.addColorStop(0.45, '#f97316');
+  flameGrad.addColorStop(1, 'rgba(239, 68, 68, 0)');
+  ctx.fillStyle = flameGrad;
+  ctx.beginPath();
+  ctx.moveTo(-18.5, -9.8);
+  ctx.lineTo(-19 - 11 * flameScale, -8.3);
+  ctx.lineTo(-18.5, -6.4);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // Metallic rear swingarm & chrome exhaust pipe
+  ctx.fillStyle = '#64748b';
+  ctx.fillRect(-12, -8.8, 12, 2.4);
+  ctx.fillStyle = '#cbd5e1';
+  ctx.beginPath();
+  ctx.moveTo(-18.5, -9.5);
+  ctx.lineTo(-5, -8.5);
+  ctx.lineTo(-5, -6.2);
+  ctx.lineTo(-18.5, -6.6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(-19, -9.4, 2, 2.8);
+
+  // Engine block & frame core
+  ctx.fillStyle = '#1e293b';
+  ctx.beginPath();
+  ctx.roundRect(-6, -13.5, 13, 7.2, 2);
+  ctx.fill();
+  ctx.fillStyle = '#475569';
+  ctx.fillRect(-4, -12.2, 8, 2);
+  ctx.fillStyle = '#f59e0b';
+  ctx.fillRect(-1, -10, 3, 2);
+
+  // Gold inverted front fork
+  ctx.strokeStyle = '#eab308';
+  ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  ctx.moveTo(13, -7.2);
+  ctx.lineTo(7.5, -19.5);
+  ctx.stroke();
+  ctx.strokeStyle = '#fef08a';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(12.2, -7.8);
+  ctx.lineTo(8.2, -16.8);
+  ctx.stroke();
+
+  // Sportbike tail, saddle & crimson-gold fairing body
+  ctx.fillStyle = '#b91c1c';
+  ctx.beginPath();
+  ctx.moveTo(-17, -14.5);
+  ctx.lineTo(-7, -13.5);
+  ctx.lineTo(-3, -10.5);
+  ctx.lineTo(9, -11);
+  ctx.lineTo(15.5, -15.5);
+  ctx.lineTo(10.5, -19.2);
+  ctx.lineTo(2, -18.5);
+  ctx.lineTo(-8, -14.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // Bright red upper fairing + gold racing stripe
+  ctx.fillStyle = '#ef4444';
+  ctx.beginPath();
+  ctx.moveTo(0, -17.8);
+  ctx.lineTo(10.8, -19.2);
+  ctx.lineTo(15.5, -15.5);
+  ctx.lineTo(6.5, -14.8);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.strokeStyle = '#facc15';
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(-14, -14.2);
+  ctx.lineTo(3, -15.4);
+  ctx.lineTo(13, -16.5);
+  ctx.stroke();
+
+  // Black leather saddle
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath();
+  ctx.moveTo(-9.5, -14.8);
+  ctx.lineTo(1.5, -15.8);
+  ctx.lineTo(0.5, -13.2);
+  ctx.lineTo(-8.5, -13.2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Tinted windscreen
+  ctx.fillStyle = 'rgba(125, 211, 252, 0.72)';
+  ctx.beginPath();
+  ctx.moveTo(8, -19);
+  ctx.lineTo(12.2, -22.2);
+  ctx.lineTo(13.5, -18.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // Headlight & warm forward beam cone
+  ctx.fillStyle = '#fef08a';
+  ctx.beginPath();
+  ctx.arc(14.6, -16, 2, 0, Math.PI * 2);
+  ctx.fill();
+
+  const beamGrad = ctx.createLinearGradient(15, -16, 42, -13);
+  beamGrad.addColorStop(0, 'rgba(254, 240, 138, 0.42)');
+  beamGrad.addColorStop(1, 'rgba(254, 240, 138, 0)');
+  ctx.fillStyle = beamGrad;
+  ctx.beginPath();
+  ctx.moveTo(15, -17.5);
+  ctx.lineTo(42, -22);
+  ctx.lineTo(42, -8);
+  ctx.lineTo(15, -14.5);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+}
+
+function drawMotoForeground(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  dir: number,
+  vx: number,
+  vy: number,
+  state: PublicPlayerState['state'],
+  time: number,
+  isStealthed: boolean,
+  isSelf: boolean,
+): void {
+  const moving = state === 'run' || Math.abs(vx) > 25;
+  const wheelieTilt = vy < -45 ? -0.14 : moving ? -0.045 : 0;
+  const rumble = Math.sin(time * (moving ? 0.055 : 0.025)) * (moving ? 0.55 : 0.25);
+
+  ctx.save();
+  if (isStealthed) {
+    ctx.globalAlpha = isSelf ? 0.52 : 0.22;
+  }
+  ctx.translate(Math.round(x), Math.round(y + rumble));
+  ctx.scale(dir >= 0 ? 1 : -1, 1);
+  ctx.rotate(wheelieTilt);
+
+  // Foreground handlebar grip & fairing lip overlapping rider's front side
+  ctx.strokeStyle = '#e2e8f0';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(7.5, -19.5);
+  ctx.lineTo(5, -21.2);
+  ctx.stroke();
+  ctx.fillStyle = '#ef4444';
+  ctx.beginPath();
+  ctx.arc(4.6, -21.4, 1.5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Front mudguard accent
+  ctx.strokeStyle = '#dc2626';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.arc(13, -7.2, 8.2, -Math.PI * 0.85, -Math.PI * 0.22);
+  ctx.stroke();
+  ctx.restore();
 }
 
 function drawAuthenticPlayer(
@@ -1621,6 +3674,7 @@ function drawAuthenticPlayer(
   pl: PublicPlayerState,
   isSelf: boolean,
   time: number,
+  nowEpoch: number,
   catalog: GameCatalog,
   activeSkillFx: ActiveFx | null,
 ): void {
@@ -1659,15 +3713,36 @@ function drawAuthenticPlayer(
     ctx.fill();
   }
 
-  // Buff aura
-  if (pl.buffActiveUntil > time && !isDead) {
-    const pulse = 0.24 + 0.1 * Math.sin(time * 0.01);
-    ctx.fillStyle = color;
-    ctx.globalAlpha = pulse;
+  const isStealthed = Boolean(!isDead && pl.stealthUntil && pl.stealthUntil > nowEpoch);
+  const hasShield = Boolean(!isDead && pl.shieldUntil && pl.shieldUntil > nowEpoch);
+  const hasClone = Boolean(!isDead && pl.cloneUntil && pl.cloneUntil > nowEpoch);
+  const isMounted = Boolean(!isDead && pl.mountTemplateId != null);
+  const charY = isMounted ? y - 9 : y;
+
+  // Buff aura (uses real server epoch time so expired buffs stop glowing cleanly)
+  if (pl.buffActiveUntil > nowEpoch && !isDead) {
+    const pulse = 0.22 + 0.08 * Math.sin(time * 0.009);
+    ctx.save();
+    ctx.strokeStyle = color;
+    ctx.lineWidth = 1.4;
+    ctx.globalAlpha = pulse * 1.45;
     ctx.beginPath();
-    ctx.ellipse(x, y - 18, 18, 22, 0, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.globalAlpha = 1;
+    ctx.ellipse(x, charY - 18, 17, 21, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  // Active defense/counter shield ring
+  if (hasShield) {
+    const shieldPulse = 0.55 + 0.25 * Math.sin(time * 0.01);
+    ctx.save();
+    ctx.strokeStyle = pl.classId === 5 ? '#7dd3fc' : pl.classId === 3 ? '#c084fc' : '#86efac';
+    ctx.lineWidth = 1.6;
+    ctx.globalAlpha = shieldPulse;
+    ctx.beginPath();
+    ctx.ellipse(x, charY - 18, 16, 20, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
   }
 
   const genderKey = pl.gender === 0 ? 0 : 1;
@@ -1693,10 +3768,12 @@ function drawAuthenticPlayer(
 
   // Select authentic frame from active nj_skill sequence when attacking!
   let cf = -1;
+  let castLockMs = 280;
   if (!isDead && activeSkillFx) {
     const sp = getSkillPaint(activeSkillFx.skillId ?? pl.lastSkillId ?? 0);
     if (sp) {
       const steps = activeSkillFx.inAir && sp.fly.length > 0 ? sp.fly : sp.stand;
+      castLockMs = Math.min(480, Math.max(280, steps.length * SKILL_FRAME_MS));
       const stepIdx = Math.floor((time - activeSkillFx.timestamp) / SKILL_FRAME_MS);
       if (stepIdx >= 0 && stepIdx < steps.length) {
         const status = steps[stepIdx].status;
@@ -1707,20 +3784,35 @@ function drawAuthenticPlayer(
     }
   }
   if (cf < 0) {
-    // Guard against epoch-vs-monotonic mismatch on remote lastAttackAt
-    const safeLastAtk = isSelf && pl.lastAttackAt <= time + 1000 ? pl.lastAttackAt : -99999;
-    cf = selectCharFrame(pl.state === 'attack' && !activeSkillFx ? 'stand' : pl.state, time, safeLastAtk, pl.name.charCodeAt(0));
+    if (isMounted) {
+      // Keep ninja seated cleanly on the Moto instead of walking legs
+      cf = pl.state === 'jump' || pl.state === 'fall' ? 1 : 0;
+    } else {
+      // Guard against epoch-vs-monotonic mismatch on remote lastAttackAt
+      const safeLastAtk = isSelf && pl.lastAttackAt <= time + 1000 ? pl.lastAttackAt : -99999;
+      cf = selectCharFrame(pl.state === 'attack' && !activeSkillFx ? 'stand' : pl.state, time, safeLastAtk, pl.name.charCodeAt(0));
+    }
   }
 
   // Lock character facing to attack/finishing direction during the swing even when player is moving
   const renderDir =
-    !isDead && activeSkillFx && activeSkillFx.dir && time - activeSkillFx.timestamp < 260
+    !isDead && activeSkillFx && activeSkillFx.dir && time - activeSkillFx.timestamp < castLockMs
       ? activeSkillFx.dir
       : pl.dir;
 
   const activeBossAura = !isDead && (pl.bossAura === 'gold' || pl.bossAura === 'red') ? pl.bossAura : null;
   if (activeBossAura) {
-    drawBossSlayerAura(ctx, x, y, time, activeBossAura, 'back');
+    drawBossSlayerAura(ctx, x, charY, time, activeBossAura, 'back');
+  }
+
+  // Kage Bunshin shadow clone rendered behind the ninja
+  const maskIconId = maskItem ? maskItem.iconId : 0;
+  if (hasClone) {
+    const cloneOffset = -renderDir * 17 + Math.sin(time * 0.008) * 2;
+    ctx.save();
+    ctx.globalAlpha = isStealthed ? 0.25 : 0.48;
+    drawPartAssembly(ctx, Math.round(x + cloneOffset), charY, renderDir, cf, headPartId, bodyPartId, legPartId, weaponPartId, 0, time, null, maskIconId);
+    ctx.restore();
   }
 
   // Hovering pet companion (e.g. Dơi đen) behind upper shoulder
@@ -1729,11 +3821,12 @@ function drawAuthenticPlayer(
     if (petImg) {
       const bob = Math.sin(time * 0.0065 + x * 0.04) * 3.5;
       const px = x - renderDir * 17;
-      const py = y - 30 + bob;
+      const py = charY - 30 + bob;
       const aspect = petImg.naturalHeight / Math.max(1, petImg.naturalWidth);
-      const pw = Math.min(18, Math.max(13, petImg.naturalWidth / 2));
-      const ph = pw * aspect;
+      const pw = Math.min(18, Math.max(13, Math.round(petImg.naturalWidth / 2)));
+      const ph = Math.round(pw * aspect);
       ctx.save();
+      ctx.imageSmoothingEnabled = false;
       ctx.translate(Math.round(px), Math.round(py));
       const rg = ctx.createRadialGradient(0, 0, 1, 0, 0, 11);
       rg.addColorStop(0, 'rgba(168, 85, 247, 0.35)');
@@ -1743,12 +3836,15 @@ function drawAuthenticPlayer(
       ctx.arc(0, 0, 11, 0, Math.PI * 2);
       ctx.fill();
       if (renderDir < 0) ctx.scale(-1, 1);
-      ctx.drawImage(petImg, -pw / 2, -ph / 2, pw, ph);
+      ctx.drawImage(petImg, -Math.round(pw / 2), -Math.round(ph / 2), pw, ph);
       ctx.restore();
     }
   }
 
-  const maskIconId = maskItem ? maskItem.iconId : 0;
+  if (isMounted) {
+    drawMotoMount(ctx, x, y, renderDir, pl.vx, pl.vy, pl.state, time, isStealthed, isSelf);
+  }
+
   ctx.save();
   if (isDead) {
     ctx.translate(x, y);
@@ -1756,12 +3852,21 @@ function drawAuthenticPlayer(
     ctx.globalAlpha = 0.65;
     drawPartAssembly(ctx, 0, 0, pl.dir, 21, headPartId, bodyPartId, legPartId, weaponPartId, pl.weaponUpgrade, time, null, maskIconId);
   } else {
-    drawPartAssembly(ctx, x, y, renderDir, cf, headPartId, bodyPartId, legPartId, weaponPartId, pl.weaponUpgrade, time, activeBossAura, maskIconId);
+    if (isStealthed) {
+      ctx.globalAlpha = isSelf ? 0.52 : 0.22;
+    }
+    const riderX = isMounted ? Math.round(x - renderDir * 2) : x;
+    const riderRumble = isMounted ? Math.sin(time * (pl.state === 'run' ? 0.055 : 0.025)) * 0.45 : 0;
+    drawPartAssembly(ctx, riderX, charY + riderRumble, renderDir, cf, headPartId, bodyPartId, legPartId, weaponPartId, pl.weaponUpgrade, time, activeBossAura, maskIconId);
   }
   ctx.restore();
 
+  if (isMounted) {
+    drawMotoForeground(ctx, x, y, renderDir, pl.vx, pl.vy, pl.state, time, isStealthed, isSelf);
+  }
+
   if (activeBossAura) {
-    drawBossSlayerAura(ctx, x, y, time, activeBossAura, 'front');
+    drawBossSlayerAura(ctx, x, charY, time, activeBossAura, 'front');
   }
 
   // Name tag & remote HP bar
@@ -1783,15 +3888,14 @@ function drawAuthenticPlayer(
       : activeBossAura === 'gold'
         ? 'rgba(56, 38, 6, 0.85)'
         : 'rgba(18, 12, 8, 0.76)';
-  const wpnBadge = pl.weaponUpgrade > 0 ? ` +${pl.weaponUpgrade}` : '';
-  const pkTag = pkPoints > 0 ? ` [HC ${pkPoints}]` : '';
-  drawTag(ctx, x, y - 50, `${pl.name} [${pl.level}]${wpnBadge}${pkTag}`, nameColor, nameBg, 7.5);
+  const tagY = isMounted ? y - 57 : y - 49;
+  drawTag(ctx, x, tagY, pl.name, nameColor, nameBg, 5.8);
   if (!isSelf) {
     const pct = Math.max(0, Math.min(1, pl.hp / Math.max(1, pl.maxHp)));
     ctx.fillStyle = 'rgba(0,0,0,0.65)';
-    ctx.fillRect(x - 13, y - 46, 26, 3);
+    ctx.fillRect(x - 11, tagY + 4, 22, 2.4);
     ctx.fillStyle = pl.pkMode ? '#ef4444' : '#22c55e';
-    ctx.fillRect(x - 13, y - 46, 26 * pct, 3);
+    ctx.fillRect(x - 11, tagY + 4, 22 * pct, 2.4);
   }
 }
 
@@ -1803,54 +3907,53 @@ function drawEffectFrame(
   anchorY: number,
   dir: number,
   subProgress = 0,
-  tintColor?: string,
 ): boolean {
   if (frameIdx < 0 || frameIdx >= eff.frames.length) return false;
 
-  // Avoid blinking blanks when nj_effect contains { idImg: 0 } spacer frames
-  let f = eff.frames[frameIdx];
-  let fadeAlpha = 1;
-  if (!f || f.idImg <= 0) {
-    if (frameIdx > 0 && eff.frames[frameIdx - 1]?.idImg > 0) {
-      f = eff.frames[frameIdx - 1];
-      fadeAlpha = Math.max(0.15, 0.65 * (1 - subProgress));
-    } else {
-      return false;
+  // Locate the last valid non-zero frame in this effect sequence; skip trailing spacer zeroes cleanly
+  let lastValidIdx = -1;
+  let nonZeroCount = 0;
+  for (let i = 0; i < eff.frames.length; i++) {
+    if (eff.frames[i]?.idImg > 0) {
+      lastValidIdx = i;
+      nonZeroCount += 1;
     }
   }
+  if (lastValidIdx < 0 || frameIdx > lastValidIdx) return false;
+
+  // Interleaved { idImg: 0 } frames inside NSO effects mean HOLD the previous visible frame (never flash blank or dim!)
+  let f = eff.frames[frameIdx];
+  if (!f || f.idImg <= 0) {
+    for (let k = frameIdx - 1; k >= 0; k--) {
+      if (eff.frames[k]?.idImg > 0) {
+        f = eff.frames[k];
+        break;
+      }
+    }
+    if (!f || f.idImg <= 0) return false;
+  }
+
   const sprite = getSkillSprite(f.idImg);
   if (!sprite) return false;
 
-  // Gentle fade-out on the last frame so animations dissipate smoothly
-  if (frameIdx === eff.frames.length - 1) {
-    fadeAlpha *= Math.max(0.25, 1 - subProgress * 0.65);
-  }
+  // Keep short 1-2 frame basic slashes at full 100% crisp opacity; only subtly taper long effects on the very last frame
+  const fadeAlpha =
+    nonZeroCount > 2 && frameIdx === lastValidIdx
+      ? Math.max(0.75, 1 - subProgress * 0.25)
+      : 1;
 
-  const scaleEase = 1 + (frameIdx === 0 ? (subProgress - 0.5) * 0.14 : subProgress * 0.06);
-  const w = (sprite.img.naturalWidth / sprite.scale) * scaleEase;
-  const h = (sprite.img.naturalHeight / sprite.scale) * scaleEase;
-  const fx = anchorX + (dir >= 0 ? f.dx : -f.dx);
-  const fy = anchorY + f.dy;
+  // Integer sprite dimensions + disabled smoothing eliminate sub-pixel blur on pixel-art attack & skill sprites
+  const w = Math.max(1, Math.round(sprite.img.naturalWidth / sprite.scale));
+  const h = Math.max(1, Math.round(sprite.img.naturalHeight / sprite.scale));
+  const fx = Math.round(anchorX + (dir >= 0 ? f.dx : -f.dx));
+  const fy = Math.round(anchorY + f.dy);
 
   ctx.save();
-  ctx.translate(Math.round(fx), Math.round(fy));
+  ctx.imageSmoothingEnabled = false;
+  ctx.translate(fx, fy);
   if (dir < 0) ctx.scale(-1, 1);
-
-  if (tintColor) {
-    // Subtle elemental halo without shadowBlur (much crisper & faster on iPhone Safari)
-    const r = Math.max(10, Math.min(28, Math.max(w, h) * 0.42));
-    ctx.globalAlpha = 0.22 * fadeAlpha;
-    const rg = ctx.createRadialGradient(0, 0, 1, 0, 0, r);
-    rg.addColorStop(0, tintColor);
-    rg.addColorStop(1, 'rgba(0,0,0,0)');
-    ctx.fillStyle = rg;
-    ctx.beginPath();
-    ctx.arc(0, 0, r, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
   ctx.globalAlpha = fadeAlpha;
-  ctx.drawImage(sprite.img, -w / 2, -h / 2, w, h);
+  ctx.drawImage(sprite.img, -Math.round(w / 2), -Math.round(h / 2), w, h);
   ctx.restore();
   return true;
 }
@@ -1865,31 +3968,29 @@ function drawCastSlashArc(
   classId: number,
 ): void {
   if (progress < 0 || progress >= 1) return;
-  const easeOut = 1 - Math.pow(1 - progress, 2.6);
-  const alpha = (1 - Math.pow(progress, 1.5)) * 0.85;
-  const radius = classId === 5 ? 24 + easeOut * 16 : classId === 6 ? 20 + easeOut * 18 : 17 + easeOut * 14;
-  const startAng = -1.25 + easeOut * 0.35;
-  const endAng = 0.95 + easeOut * 0.25;
+  const easeOut = 1 - Math.pow(1 - progress, 2.2);
+  const alpha = 1 - Math.pow(progress, 1.8);
+  const radius = classId === 5 ? 23 + easeOut * 14 : classId === 6 ? 19 + easeOut * 16 : 16 + easeOut * 12;
+  const startAng = -1.2 + easeOut * 0.3;
+  const endAng = 0.9 + easeOut * 0.2;
 
   ctx.save();
-  ctx.translate(Math.round(x + dir * (10 + easeOut * 8)), Math.round(y - 19));
+  ctx.translate(Math.round(x + dir * (10 + easeOut * 7)), Math.round(y - 19));
   if (dir < 0) ctx.scale(-1, 1);
 
-  // Outer elemental ribbon
-  ctx.globalAlpha = alpha * 0.55;
+  ctx.globalAlpha = alpha * 0.92;
   ctx.strokeStyle = color;
-  ctx.lineWidth = (classId === 5 ? 9 : 6.5) * (1 - progress * 0.55);
+  ctx.lineWidth = (classId === 5 ? 4.2 : 3.2) * (1 - progress * 0.45);
   ctx.lineCap = 'round';
   ctx.beginPath();
   ctx.arc(0, 0, radius, startAng, endAng);
   ctx.stroke();
 
-  // Crisp inner highlight core
-  ctx.globalAlpha = alpha * 0.85;
-  ctx.strokeStyle = '#fff8dc';
-  ctx.lineWidth = 2.2 * (1 - progress * 0.6);
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = '#fffbeb';
+  ctx.lineWidth = 1.6 * (1 - progress * 0.4);
   ctx.beginPath();
-  ctx.arc(0, 0, radius - 1, startAng + 0.15, endAng - 0.1);
+  ctx.arc(0, 0, radius - 0.5, startAng + 0.12, endAng - 0.1);
   ctx.stroke();
 
   ctx.restore();
@@ -1918,18 +4019,35 @@ function drawSkillFx(
 
   const steps = fx.inAir && sp.fly.length > 0 ? sp.fly : sp.stand;
   const hasProjectile = steps.some((s) => s.arrowId > 0);
+  const hasStepSprites = steps.some((s) => s.effS0Id > 0 || s.effS1Id > 0 || s.effS2Id > 0 || s.arrowId > 0);
 
-  // Subtle expanding aura ring for self-buff skills (no targetX)
-  if (fx.targetX === undefined && age < 620) {
-    const bp = age / 620;
+  // Expanding aura rings for self-buff / support skills (no targetX) + optional effId aura sprite
+  if (fx.targetX === undefined && age < 680) {
+    const bp = age / 680;
     ctx.save();
-    ctx.globalAlpha = (1 - bp) * 0.72;
+    ctx.globalAlpha = (1 - bp) * 0.85;
     ctx.strokeStyle = color;
-    ctx.lineWidth = 2.8 * (1 - bp * 0.4);
+    ctx.lineWidth = 2.2 * (1 - bp * 0.35);
     ctx.beginPath();
-    ctx.ellipse(originX, originY - 16, 12 + bp * 34, 9 + bp * 22, 0, 0, Math.PI * 2);
+    ctx.ellipse(Math.round(originX), Math.round(originY - 16), 11 + bp * 32, 8 + bp * 20, 0, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.globalAlpha = (1 - bp) * 0.65;
+    ctx.strokeStyle = '#fef9c3';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.ellipse(Math.round(originX), Math.round(originY - 2), 8 + bp * 26, 3 + bp * 8, 0, 0, Math.PI * 2);
     ctx.stroke();
     ctx.restore();
+
+    if (sp.effId > 0 && sp.effId !== 70) {
+      const buffEff = getSkillEffect(sp.effId);
+      if (buffEff) {
+        const bfIdx = Math.floor(age / SKILL_FRAME_MS);
+        const bfSub = (age % SKILL_FRAME_MS) / SKILL_FRAME_MS;
+        drawEffectFrame(ctx, buffEff, bfIdx, originX, originY - 18, dir, bfSub);
+      }
+    }
   }
 
   // 1. Render authentic nj_effect slash / cast / wind / elemental layers (effS0, effS1, effS2)
@@ -1944,19 +4062,19 @@ function drawSkillFx(
 
     if (step.effS0Id > 0) {
       const eff = getSkillEffect(step.effS0Id);
-      if (eff && drawEffectFrame(ctx, eff, effFrameIdx, originX + dir * step.e0dx, originY + step.e0dy, dir, subP, color)) {
+      if (eff && drawEffectFrame(ctx, eff, effFrameIdx, originX + dir * step.e0dx, originY + step.e0dy, dir, subP)) {
         drewCastSprite = true;
       }
     }
     if (step.effS1Id > 0) {
       const eff = getSkillEffect(step.effS1Id);
-      if (eff && drawEffectFrame(ctx, eff, effFrameIdx, originX + dir * step.e1dx, originY + step.e1dy, dir, subP, color)) {
+      if (eff && drawEffectFrame(ctx, eff, effFrameIdx, originX + dir * step.e1dx, originY + step.e1dy, dir, subP)) {
         drewCastSprite = true;
       }
     }
     if (step.effS2Id > 0) {
       const eff = getSkillEffect(step.effS2Id);
-      if (eff && drawEffectFrame(ctx, eff, effFrameIdx, originX + dir * step.e2dx, originY + step.e2dy, dir, subP, color)) {
+      if (eff && drawEffectFrame(ctx, eff, effFrameIdx, originX + dir * step.e2dx, originY + step.e2dy, dir, subP)) {
         drewCastSprite = true;
       }
     }
@@ -1980,14 +4098,14 @@ function drawSkillFx(
 
           // Crisp motion streak trail
           ctx.save();
-          const tailLen = isShuriken ? 26 : 34;
+          const tailLen = isShuriken ? 22 : 28;
           const tx = px - Math.cos(angle) * tailLen * Math.min(1, p * 3);
           const ty = py - Math.sin(angle) * tailLen * Math.min(1, p * 3);
           const grad = ctx.createLinearGradient(tx, ty, px, py);
           grad.addColorStop(0, 'rgba(255,255,255,0)');
           grad.addColorStop(1, color);
           ctx.strokeStyle = grad;
-          ctx.lineWidth = isShuriken ? 4 : 2.8;
+          ctx.lineWidth = isShuriken ? 2.6 : 2.0;
           ctx.lineCap = 'round';
           ctx.globalAlpha = 0.85;
           ctx.beginPath();
@@ -2000,17 +4118,11 @@ function drawSkillFx(
           const frameImgId = arrDef.imgId[0];
           const sprite = getSkillSprite(frameImgId);
           ctx.save();
+          ctx.imageSmoothingEnabled = false;
           ctx.translate(Math.round(px), Math.round(py));
           if (sprite) {
-            const w = sprite.img.naturalWidth / sprite.scale;
-            const h = sprite.img.naturalHeight / sprite.scale;
-            // Crisp elemental backing glow without shadowBlur
-            ctx.globalAlpha = 0.32;
-            ctx.fillStyle = color;
-            ctx.beginPath();
-            ctx.arc(0, 0, Math.max(6, Math.max(w, h) * 0.45), 0, Math.PI * 2);
-            ctx.fill();
-            ctx.globalAlpha = 1;
+            const w = Math.max(1, Math.round(sprite.img.naturalWidth / sprite.scale));
+            const h = Math.max(1, Math.round(sprite.img.naturalHeight / sprite.scale));
             if (isShuriken) {
               ctx.rotate(projAge * 0.035 * dir);
             } else {
@@ -2019,16 +4131,16 @@ function drawSkillFx(
                 ctx.scale(1, -1);
               }
             }
-            ctx.drawImage(sprite.img, -w / 2, -h / 2, w, h);
+            ctx.drawImage(sprite.img, -Math.round(w / 2), -Math.round(h / 2), w, h);
           } else {
             // Immediate elemental projectile fallback while PNG downloads
             ctx.fillStyle = color;
             ctx.beginPath();
-            ctx.arc(0, 0, isShuriken ? 6 : 4.5, 0, Math.PI * 2);
+            ctx.arc(0, 0, isShuriken ? 5 : 4, 0, Math.PI * 2);
             ctx.fill();
             ctx.fillStyle = '#fff8dc';
             ctx.beginPath();
-            ctx.arc(0, 0, 2.4, 0, Math.PI * 2);
+            ctx.arc(0, 0, 2, 0, Math.PI * 2);
             ctx.fill();
           }
           ctx.restore();
@@ -2038,9 +4150,9 @@ function drawSkillFx(
     }
   }
 
-  // Always render a crisp dynamic slash arc on non-buff attacks when no cast sprite is active yet
-  // (guarantees players never see "only the character's arm swinging"!)
-  if (fx.targetX !== undefined && age < 260 && (!drewCastSprite || !hasProjectile)) {
+  // Only draw vector slash arc when this skill step has NO real NSO sprite or projectile rendered yet
+  // (prevents smudgy arcs from painting over crisp pixel-art basic attack & skill sprites!)
+  if (fx.targetX !== undefined && age < 260 && !drewCastSprite && !hasStepSprites) {
     drawCastSlashArc(ctx, originX, originY, dir, color, age / 260, classId);
   }
 
@@ -2061,21 +4173,25 @@ function drawSkillFx(
       const hitSubP = (hitAge % 68) / 68;
 
       for (const tgt of fx.hitTargets) {
-        // Colored shockwave ring & crisp spark cross (replaces washed-out white circle flash)
-        if (ringP >= 0 && ringP < 1) {
+        const drewHitSprite =
+          hitEff && hitFrame < hitEff.frames.length
+            ? drawEffectFrame(ctx, hitEff, hitFrame, tgt.x, tgt.y - 12, dir, hitSubP)
+            : false;
+
+        // Subtle crisp impact spark only if hit effect sprite hasn't rendered
+        if (!drewHitSprite && ringP >= 0 && ringP < 1) {
           ctx.save();
           ctx.translate(Math.round(tgt.x), Math.round(tgt.y - 16));
           ctx.globalAlpha = (1 - ringP) * 0.85;
           ctx.strokeStyle = color;
-          ctx.lineWidth = 2.8 * (1 - ringP * 0.6);
+          ctx.lineWidth = 2.0 * (1 - ringP * 0.5);
           ctx.beginPath();
-          ctx.arc(0, 0, 6 + ringP * 18, 0, Math.PI * 2);
+          ctx.arc(0, 0, 5 + ringP * 14, 0, Math.PI * 2);
           ctx.stroke();
 
-          // Diagonal spark flare
-          const sLen = 6 + (1 - ringP) * 10;
+          const sLen = 5 + (1 - ringP) * 8;
           ctx.strokeStyle = '#fff3b0';
-          ctx.lineWidth = 1.6;
+          ctx.lineWidth = 1.4;
           ctx.beginPath();
           ctx.moveTo(-sLen, -sLen * 0.4);
           ctx.lineTo(sLen, sLen * 0.4);
@@ -2083,9 +4199,6 @@ function drawSkillFx(
           ctx.lineTo(-sLen * 0.4, sLen);
           ctx.stroke();
           ctx.restore();
-        }
-        if (hitEff && hitFrame < hitEff.frames.length) {
-          drawEffectFrame(ctx, hitEff, hitFrame, tgt.x, tgt.y - 12, dir, hitSubP, color);
         }
       }
     }
@@ -2105,14 +4218,18 @@ function drawTag(
   ctx.font = `700 ${fontSize}px "Be Vietnam Pro", sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  const w = ctx.measureText(text).width + 7;
-  const h = fontSize + 4;
+  const compact = fontSize <= 6.5;
+  const padX = compact ? 4.4 : 7;
+  const padY = compact ? 2.6 : 4;
+  const radius = compact ? 2.2 : 3;
+  const w = ctx.measureText(text).width + padX;
+  const h = fontSize + padY;
   ctx.fillStyle = bg;
   ctx.beginPath();
-  ctx.roundRect(x - w / 2, y - h / 2, w, h, 3);
+  ctx.roundRect(x - w / 2, y - h / 2, w, h, radius);
   ctx.fill();
   ctx.fillStyle = color;
-  ctx.fillText(text, x, y + 0.5);
+  ctx.fillText(text, x, y + (compact ? 0.3 : 0.5));
   ctx.restore();
 }
 
@@ -2146,30 +4263,84 @@ export function renderMiniMap(
   mobs: MobRuntimeState[],
 ): void {
   ctx.clearRect(0, 0, w, h);
-  ctx.fillStyle = '#141c24';
+  const bgGrad = ctx.createLinearGradient(0, 0, 0, h);
+  if (map.zoneTheme === 'ice_cave') {
+    bgGrad.addColorStop(0, '#071626');
+    bgGrad.addColorStop(1, '#102b44');
+  } else if (map.zoneTheme === 'cave') {
+    bgGrad.addColorStop(0, '#161213');
+    bgGrad.addColorStop(1, '#261e1d');
+  } else if (map.zoneTheme === 'snow') {
+    bgGrad.addColorStop(0, '#1f364d');
+    bgGrad.addColorStop(1, '#334e68');
+  } else {
+    bgGrad.addColorStop(0, '#13202e');
+    bgGrad.addColorStop(1, '#1f3242');
+  }
+  ctx.fillStyle = bgGrad;
   ctx.fillRect(0, 0, w, h);
 
   const sx = w / Math.max(1, map.tmw);
   const sy = h / Math.max(1, map.tmh);
 
+  const isCaveMini = map.zoneTheme === 'cave' || map.zoneTheme === 'ice_cave';
   for (let ty = 0; ty < map.tmh; ty++) {
     for (let tx = 0; tx < map.tmw; tx++) {
       const flag = map.types[ty * map.tmw + tx] ?? 0;
-      if ((flag & TILE_FLAGS.T_SOLIDGROUND) !== 0) {
-        ctx.fillStyle = '#5c4632';
+      const aboveFlag = ty > 0 ? map.types[(ty - 1) * map.tmw + tx] ?? 0 : 0;
+      const isWalkTop = isCaveMini
+        ? (flag & TILE_FLAGS.T_BRIDGE) !== 0 || isWalkableCavePath(map, tx, ty)
+        : (flag & (TILE_FLAGS.T_TOP | TILE_FLAGS.T_BRIDGE)) !== 0 &&
+          (aboveFlag & (TILE_FLAGS.T_SOLIDGROUND | TILE_FLAGS.T_LEFT | TILE_FLAGS.T_RIGHT)) === 0;
+      const isTunnelVoid = isCaveMini && !isWalkTop && isCaveTunnelBackdrop(map, tx, ty);
+      if ((flag & (TILE_FLAGS.T_WATERFLOW | TILE_FLAGS.T_WATERFALL | TILE_FLAGS.T_TOPFALL)) !== 0) {
+        ctx.fillStyle = map.zoneTheme === 'cave' ? 'rgba(45, 138, 145, 0.72)' : 'rgba(56, 189, 248, 0.72)';
         ctx.fillRect(tx * sx, ty * sy, Math.ceil(sx), Math.ceil(sy));
-      } else if ((flag & TILE_FLAGS.T_TOP) !== 0) {
-        ctx.fillStyle = '#68a357';
+      } else if (isTunnelVoid) {
+        // Recessed open tunnel interior on minimap
+        ctx.fillStyle = map.zoneTheme === 'ice_cave' ? 'rgba(7, 27, 46, 0.55)' : 'rgba(19, 15, 18, 0.55)';
+        ctx.fillRect(tx * sx, ty * sy, Math.ceil(sx), Math.ceil(sy));
+      } else if ((flag & (TILE_FLAGS.T_SOLIDGROUND | TILE_FLAGS.T_LEFT | TILE_FLAGS.T_RIGHT)) !== 0) {
+        const belowIsTunnel = isCaveMini && ty + 1 < map.tmh && isCaveTunnelBackdrop(map, tx, ty + 1);
+        if (!(isWalkTop && belowIsTunnel)) {
+          ctx.fillStyle =
+            map.zoneTheme === 'ice_cave'
+              ? '#163b5c'
+              : map.zoneTheme === 'snow'
+                ? '#4a5d6e'
+                : map.zoneTheme === 'cave'
+                  ? '#382c28'
+                  : '#5e4733';
+          ctx.fillRect(tx * sx, ty * sy, Math.ceil(sx), Math.ceil(sy));
+        }
+        if (isWalkTop && isCaveMini) {
+          ctx.fillStyle = map.zoneTheme === 'ice_cave' ? '#bae6fd' : '#e4d5c3';
+          ctx.fillRect(tx * sx, ty * sy, Math.ceil(sx), Math.max(1.4, Math.ceil(sy * 0.5)));
+        }
+      } else if ((flag & (TILE_FLAGS.T_TOP | TILE_FLAGS.T_BRIDGE)) !== 0) {
+        ctx.fillStyle =
+          map.zoneTheme === 'snow'
+            ? '#dbeafe'
+            : map.zoneTheme === 'ice_cave'
+              ? '#7dd3fc'
+              : map.zoneTheme === 'cave'
+                ? '#e4d5c3'
+                : '#6fb35b';
         ctx.fillRect(tx * sx, ty * sy, Math.ceil(sx), Math.max(1.5, Math.ceil(sy)));
       }
     }
   }
 
-  ctx.fillStyle = '#fde047';
   for (const wp of map.waypoints) {
     const wx = ((wp.minX + wp.maxX) / 2 / map.tileSize) * sx;
     const wy = ((wp.minY + wp.maxY) / 2 / map.tileSize) * sy;
-    ctx.fillRect(wx - 2.5, wy - 2.5, 5, 5);
+    const isVoid = VOID_BOSS_BY_MAP_ID.has(wp.targetMapId);
+    ctx.fillStyle = isVoid ? '#e879f9' : '#fde047';
+    ctx.strokeStyle = isVoid ? '#3b0764' : '#422006';
+    ctx.lineWidth = 0.8;
+    const sz = isVoid ? 6 : 5;
+    ctx.fillRect(wx - sz / 2, wy - sz / 2, sz, sz);
+    ctx.strokeRect(wx - sz / 2, wy - sz / 2, sz, sz);
   }
 
   ctx.fillStyle = '#38bdf8';
@@ -2179,20 +4350,33 @@ export function renderMiniMap(
     ctx.fillRect(nx - 2, ny - 2, 4, 4);
   }
 
-  ctx.fillStyle = '#f87171';
   for (const m of mobs) {
     if (!m.alive) continue;
     const mx = (m.x / map.tileSize) * sx;
     const my = (m.y / map.tileSize) * sy;
-    ctx.fillRect(mx - 1.5, my - 1.5, 3, 3);
+    const isBoss = m.levelBoss > 0;
+    ctx.fillStyle = isBoss ? '#fbbf24' : '#f87171';
+    const r = isBoss ? 2.4 : 1.5;
+    ctx.fillRect(mx - r, my - r, r * 2, r * 2);
   }
 
   for (const p of players) {
     const px = (p.x / map.tileSize) * sx;
     const py = (p.y / map.tileSize) * sy;
-    ctx.fillStyle = p.id === selfId ? '#4ade80' : '#ffffff';
-    ctx.beginPath();
-    ctx.arc(px, py, p.id === selfId ? 3 : 2, 0, Math.PI * 2);
-    ctx.fill();
+    if (p.id === selfId) {
+      ctx.fillStyle = 'rgba(74, 222, 128, 0.35)';
+      ctx.beginPath();
+      ctx.arc(px, py, 5, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#4ade80';
+      ctx.beginPath();
+      ctx.arc(px, py, 2.8, 0, Math.PI * 2);
+      ctx.fill();
+    } else {
+      ctx.fillStyle = '#ffffff';
+      ctx.beginPath();
+      ctx.arc(px, py, 2, 0, Math.PI * 2);
+      ctx.fill();
+    }
   }
 }

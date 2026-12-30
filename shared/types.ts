@@ -120,6 +120,22 @@ export interface SkillTemplate {
   levels: SkillLevel[];
 }
 
+export function extractSkillOption(
+  opt: { id?: number; param?: number } | number[] | undefined,
+): { id: number; param: number } | null {
+  if (!opt) return null;
+  if (Array.isArray(opt)) {
+    const param = Number(opt[0]);
+    const id = Number(opt[1]);
+    if (!Number.isFinite(id) || !Number.isFinite(param)) return null;
+    return { id, param };
+  }
+  const id = Number(opt.id);
+  const param = Number(opt.param);
+  if (!Number.isFinite(id) || !Number.isFinite(param)) return null;
+  return { id, param };
+}
+
 export function getSkillLevelData(
   skillTpl: SkillTemplate | undefined,
   point: number,
@@ -278,13 +294,29 @@ export interface PublicPlayerState {
   armorTemplateId: number | null;
   maskTemplateId?: number | null;
   petTemplateId?: number | null;
+  mountTemplateId?: number | null;
   buffActiveUntil: number;
   bossAura?: 'gold' | 'red' | null;
   pkMode?: boolean;
   pkPoints?: number;
+  stealthUntil?: number;
+  shieldUntil?: number;
+  cloneUntil?: number;
   lastSkillId: number;
   lastAttackAt: number;
 }
+
+export type SkillBuffKey =
+  | 'stealth'
+  | 'burn_aura'
+  | 'decoy'
+  | 'mana_guard'
+  | 'berserk'
+  | 'heal_aura'
+  | 'team_aura'
+  | 'resist_aura'
+  | 'ice_shield'
+  | 'clone';
 
 export interface ActiveEffect {
   id: string;
@@ -296,6 +328,15 @@ export interface ActiveEffect {
   mpPerTick: number;
   atkMult?: number;
   expMult?: number;
+  buffKey?: SkillBuffKey;
+  atkPctBonus?: number;
+  defPctBonus?: number;
+  dmgReductionPct?: number;
+  evasionBonus?: number;
+  resistBonus?: number;
+  absorbCharges?: number;
+  burnAuraDmg?: number;
+  critNextAttack?: boolean;
   startedAt: number;
   expiresAt: number;
   durationMs: number;
@@ -332,6 +373,12 @@ export interface PrivatePlayerData extends PublicPlayerState {
   resistAll?: number;
   hpRegen5s?: number;
   mpRegen5s?: number;
+  expBonusPct?: number;
+  supportBonusPct?: number;
+  counterFreezePct?: number;
+  counterFreezeMs?: number;
+  firstStrikePct?: number;
+  stunBonusMs?: number;
   // Equipment slots indexed by type (0..9)
   equipment: Record<string, ItemInstance | null>;
   bag: ItemInstance[];
@@ -437,6 +484,11 @@ export interface MobRuntimeState {
   hurtAt: number;
   attackAt: number;
   targetPlayerId: string | null;
+  frozenUntil?: number;
+  stunnedUntil?: number;
+  burnUntil?: number;
+  burnDmg?: number;
+  burnOwnerId?: string | null;
 }
 
 export interface ItemDropState {
@@ -465,7 +517,7 @@ export interface ChatMessage {
 
 export interface FloatingFxEvent {
   id: string;
-  kind: 'damage' | 'crit' | 'miss' | 'heal' | 'exp' | 'yen' | 'skill' | 'levelup' | 'loot' | 'boss_defeat';
+  kind: 'damage' | 'crit' | 'miss' | 'heal' | 'exp' | 'yen' | 'skill' | 'levelup' | 'loot' | 'boss_defeat' | 'mob_attack';
   x: number;
   y: number;
   text?: string;
@@ -498,6 +550,9 @@ export interface NpcDialogPayload {
       | 'leaderboard'
       | 'quest_accept'
       | 'quest_complete'
+      | 'hidden_clue'
+      | 'hidden_accept'
+      | 'hidden_complete'
       | 'close';
     storeType?: number;
     classId?: number;
@@ -561,7 +616,81 @@ export type ServerWsMessage =
   | { type: 'duel:invite'; invite: DuelInvitePayload }
   | { type: 'duel:state'; duel: DuelActivePayload }
   | { type: 'duel:ended'; won: boolean; opponentName: string; yenDelta: number }
+  | { type: 'events:state'; events: EventsStatePayload }
+  | { type: 'boss:banner'; title: string; subtitle: string; tone: 'upcoming' | 'spawn' | 'hp' | 'defeat' | 'expired'; bossMapId?: number }
   | { type: 'pong'; ts: number };
+
+export interface BossRaidTopDamager {
+  playerId: string;
+  playerName: string;
+  damage: number;
+}
+
+export interface BossRaidPublicState {
+  bossMapId: number;
+  bossTemplateId: number;
+  name: string;
+  level: number;
+  bossTier: 1 | 2;
+  cycleType: 'weekly' | 'monthly';
+  cycleKey: string;
+  hostMapId: number;
+  hostMapName: string;
+  element: string;
+  natureLabel: string;
+  auraColor: string;
+  status: 'sealed' | 'upcoming' | 'active' | 'defeated' | 'expired';
+  maxHp: number;
+  currentHp: number;
+  hpPct: number;
+  isLocked: boolean;
+  windowStartMs: number;
+  windowEndMs: number;
+  nextOpenMs: number;
+  topDamagerId: string | null;
+  topDamagerName: string | null;
+  topDamage: number;
+  finisherId: string | null;
+  finisherName: string | null;
+  myDamage: number;
+  topList: BossRaidTopDamager[];
+}
+
+export interface PlayerDailyQuestStatus {
+  id: 'daily_kills' | 'daily_cave' | 'daily_upgrade' | 'daily_yen';
+  progress: number;
+  target: number;
+  claimed: boolean;
+}
+
+export interface EventsStatePayload {
+  serverTimeMs: number;
+  vnDateKey: string;
+  vnWeekKey: string;
+  vnMonthKey: string;
+  login: {
+    loginDay: number; // 0..7 claimed count in current cycle
+    canClaimToday: boolean;
+    nextDayToClaim: number; // 1..7
+    lastClaimDate: string | null;
+  };
+  daily: PlayerDailyQuestStatus[];
+  weeklyBossQuest: {
+    damage: number;
+    kills: number;
+    targetDamage: number;
+    claimed: boolean;
+  };
+  monthlyBossQuest: {
+    damage: number;
+    kills: number;
+    targetDamage: number;
+    claimed: boolean;
+  };
+  bosses: BossRaidPublicState[];
+  claimableCount: number;
+  activeBossCount: number;
+}
 
 export type AccountApprovalStatus = 'pending' | 'approved' | 'rejected';
 

@@ -3,11 +3,11 @@ import {
   Backpack,
   BookMarked,
   BookOpen,
+  CalendarCheck,
   GraduationCap,
   LayoutGrid,
   LogOut,
   Map as MapIcon,
-  Maximize2,
   MessageCircle,
   ScrollText,
   Send,
@@ -36,7 +36,7 @@ import MobileCombatPad from './MobileCombatPad.tsx';
 import MobileMenuDialog from './MobileMenuDialog.tsx';
 import MobaJoystick from './MobaJoystick.tsx';
 
-export type ActivePanel = null | 'inventory' | 'stats' | 'skills' | 'tasks' | 'worldmap' | 'notebook' | 'leaderboard' | 'npcguide' | 'npc' | 'shop' | 'secretshop' | 'upgrade' | 'social';
+export type ActivePanel = null | 'inventory' | 'stats' | 'skills' | 'tasks' | 'events' | 'worldmap' | 'notebook' | 'leaderboard' | 'npcguide' | 'npc' | 'shop' | 'secretshop' | 'upgrade' | 'social';
 
 interface HudProps {
   player: PrivatePlayerData;
@@ -49,6 +49,7 @@ interface HudProps {
   selectedMob: MobRuntimeState | null;
   chatMessages: ChatMessage[];
   socialBadgeCount: number;
+  eventsBadgeCount?: number;
   isSafeMap: boolean;
   onTogglePkMode: () => void;
   onOpenPanel: (panel: ActivePanel) => void;
@@ -84,6 +85,7 @@ export default function Hud({
   selectedMob,
   chatMessages,
   socialBadgeCount,
+  eventsBadgeCount = 0,
   isSafeMap,
   onTogglePkMode,
   onOpenPanel,
@@ -133,6 +135,13 @@ export default function Hud({
   useEffect(() => {
     if (!isMobile) setCdNow(Date.now());
   }, [cooldowns, isMobile]);
+
+  const isValidHotbarSkill = (stid: number | null | undefined): stid is number => {
+    if (stid === null || stid === undefined || stid === 0) return false;
+    const skTpl = catalog.skills[String(stid)];
+    if (!skTpl || skTpl.type === 0) return false;
+    return player.skills.some((s) => s.templateId === stid && s.point > 0);
+  };
 
   const getDesktopSkillCd = (stid: number) => {
     const skTpl = catalog.skills[String(stid)];
@@ -230,6 +239,7 @@ export default function Hud({
   }
 
   const pendingUnspentPoints = player.potentialPoints + player.skillPoints;
+  const totalMobileMenuBadge = pendingUnspentPoints + socialBadgeCount + eventsBadgeCount;
   const fpsTone = fps >= 50 ? 'text-[#4ade80]' : fps >= 30 ? 'text-[#facc15]' : 'text-[#f87171]';
   const pingTone =
     pingMs === null
@@ -315,9 +325,6 @@ export default function Hud({
                 {/* Yen */}
                 <div className="flex items-center justify-between gap-1 text-[9px] font-num text-[#f2dfb9]">
                   <span className="text-[#fde047] truncate">{player.yen.toLocaleString('vi-VN')} Yên</span>
-                  <span className={`shrink-0 ${isNegativeExp ? 'text-[#f87171]' : 'text-[#d6ba92]'}`}>
-                    {Math.round(player.exp).toLocaleString('vi-VN')}/{Math.round(player.expToNext).toLocaleString('vi-VN')}
-                  </span>
                 </div>
               </div>
             </div>
@@ -388,29 +395,58 @@ export default function Hud({
               </div>
             )}
 
-            {/* Compact Quest Card */}
-            <button
-              type="button"
-              onClick={() => onOpenPanel('tasks')}
-              className={`w-full text-left rounded-lg px-2 py-1 active:scale-[0.99] border ${
-                questStep === 2
-                  ? 'bg-[#0f291e]/90 border-[#22c55e]/85'
-                  : questStep === 0
-                    ? 'bg-[#172336]/90 border-[#38bdf8]/80'
-                    : 'bg-[#1f150e]/82 border-[#7c5630]/80'
-              }`}
-            >
-              <div className="text-[10px] font-bold text-[#ffd97d] truncate">
-                {activeQuest.repeatable ? '∞' : `#${activeQuest.id + 1}/100`} · {activeQuest.name}
-              </div>
-              <div className={`text-[9px] truncate ${questStep === 2 ? 'text-[#86efac] font-semibold' : questStep === 0 ? 'text-[#7dd3fc] font-semibold' : 'text-[#e5cfa8]'}`}>
-                {questStep === 0
-                  ? `Gặp ${questNpcName} (${questNpcMap}) nhận NV`
-                  : questStep === 2
-                    ? `Xong! Về gặp ${questNpcName} (${questNpcMap}) nhận quà`
-                    : `${activeQuest.targetLabel} (${Math.min(player.task.count, activeQuest.requiredCount)}/${activeQuest.requiredCount})`}
-              </div>
-            </button>
+            {/* Compact Quest Icon + nearby NPC button grouped in the top-left corner */}
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => onOpenPanel('tasks')}
+                className={`relative w-10 h-10 rounded-xl flex items-center justify-center active:scale-95 transition-transform border shadow-md shrink-0 ${
+                  questStep === 2
+                    ? 'bg-[#0f291e]/92 border-[#22c55e]/90 text-[#86efac]'
+                    : questStep === 0
+                      ? 'bg-[#172336]/92 border-[#38bdf8]/85 text-[#7dd3fc]'
+                      : 'bg-[#1f150e]/88 border-[#7c5630]/85 text-[#ffd97d]'
+                }`}
+                title={`${activeQuest.name} — ${
+                  questStep === 0
+                    ? `Gặp ${questNpcName} (${questNpcMap}) nhận NV`
+                    : questStep === 2
+                      ? `Xong! Về gặp ${questNpcName} (${questNpcMap}) nhận quà`
+                      : `${activeQuest.targetLabel} (${Math.min(player.task.count, activeQuest.requiredCount)}/${activeQuest.requiredCount})`
+                }`}
+                aria-label="Mở nhiệm vụ"
+              >
+                <ScrollText className="w-5 h-5" />
+                {questStep === 0 ? (
+                  <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#0284c7] border border-[#bae6fd] text-[9px] font-bold text-white flex items-center justify-center leading-none">
+                    !
+                  </span>
+                ) : questStep === 2 ? (
+                  <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-[#16a34a] border border-[#bbf7d0] text-[9px] font-bold text-white flex items-center justify-center leading-none">
+                    ✓
+                  </span>
+                ) : (
+                  <span className="absolute -top-0.5 -right-0.5 w-2.5 h-2.5 rounded-full bg-[#f59e0b] border border-[#fde68a]" />
+                )}
+              </button>
+
+              {hasNearbyNpc && (
+                <button
+                  type="button"
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    onInteractNearestNpc();
+                  }}
+                  className="nso-btn h-10 px-2.5 rounded-xl text-[11px] font-bold flex items-center gap-1 shadow-md whitespace-nowrap active:scale-95 transition-transform"
+                  title="Nói chuyện NPC"
+                  aria-label="Nói chuyện NPC"
+                >
+                  <MessageCircle className="w-4 h-4" />
+                  NPC
+                </button>
+              )}
+            </div>
           </div>
 
           {/* Center-Top: Selected Target Mob Bar on Mobile */}
@@ -428,7 +464,7 @@ export default function Hud({
             </div>
           )}
 
-          {/* Top-Right: Map Tag + Fullscreen Rotate + Chat + Menu + FPS/Ping */}
+          {/* Top-Right: Map Tag (name only) + Chat + Menu Hub */}
           <div className="pointer-events-auto flex flex-col items-end gap-1">
             <div className="flex items-center gap-1.5">
               <button
@@ -438,29 +474,14 @@ export default function Hud({
                   setMobileMenuOpen(false);
                   onOpenPanel('worldmap');
                 }}
-                className="nso-panel border-[#7c5630] hover:border-[#f4b942] rounded-xl px-2.5 h-11 text-right max-w-[136px] flex flex-col justify-center shadow-md border transition-colors"
+                className="nso-panel border-[#7c5630] hover:border-[#f4b942] rounded-xl px-2.5 h-11 text-right max-w-[140px] flex items-center justify-center shadow-md border transition-colors"
                 title="Mở bản đồ thế giới"
                 aria-label="Mở bản đồ thế giới"
               >
-                <div className="text-[10px] font-bold text-[#ffd97d] truncate leading-tight">
+                <span className="text-[11px] font-bold text-[#ffd97d] truncate leading-tight">
                   {map.name}
-                </div>
-                <div className="text-[9px] font-num text-[#7dd3fc] whitespace-nowrap leading-tight">
-                  Khu chung · {players.length} ng
-                </div>
+                </span>
               </button>
-
-              {!isFullscreen && (
-                <button
-                  type="button"
-                  onClick={onRequestLandscape}
-                  className="nso-btn-secondary w-11 h-11 rounded-xl flex items-center justify-center shadow-md"
-                  title="Toàn màn hình & Xoay ngang"
-                  aria-label="Toàn màn hình"
-                >
-                  <Maximize2 className="w-4 h-4 text-[#ffd97d]" />
-                </button>
-              )}
 
               <button
                 type="button"
@@ -486,25 +507,6 @@ export default function Hud({
                 type="button"
                 onClick={() => {
                   setMobileChatOpen(false);
-                  setMobileMenuOpen(false);
-                  onOpenPanel('social');
-                }}
-                className="relative nso-btn-secondary w-11 h-11 rounded-xl flex items-center justify-center shadow-md"
-                title="Người chơi & Bạn bè"
-                aria-label="Người chơi & Bạn bè"
-              >
-                <Users className="w-5 h-5 text-[#ffd97d]" />
-                {socialBadgeCount > 0 && (
-                  <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#dc2626] border border-[#fecaca] text-[9px] font-bold text-white flex items-center justify-center font-num">
-                    {socialBadgeCount > 9 ? '9+' : socialBadgeCount}
-                  </span>
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => {
-                  setMobileChatOpen(false);
                   setMobileMenuOpen(true);
                 }}
                 className="relative nso-btn w-11 h-11 rounded-xl flex items-center justify-center shadow-md"
@@ -512,9 +514,9 @@ export default function Hud({
                 aria-label="Mở menu thông tin"
               >
                 <LayoutGrid className="w-5 h-5" />
-                {pendingUnspentPoints > 0 && (
+                {totalMobileMenuBadge > 0 && (
                   <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#dc2626] border border-[#fecaca] text-[9px] font-bold text-white flex items-center justify-center font-num">
-                    {pendingUnspentPoints}
+                    {totalMobileMenuBadge > 99 ? '99+' : totalMobileMenuBadge}
                   </span>
                 )}
               </button>
@@ -536,11 +538,6 @@ export default function Hud({
                 <Skull className="w-3 h-3" />
                 {player.pkMode ? 'Đồ sát: BẬT' : 'Đồ sát'}
               </button>
-              <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#1a110b]/82 border border-[#7c5630]/75 text-[10px] font-num font-semibold shadow-sm">
-                <span className={fpsTone}>FPS {fps}</span>
-                <span className="text-[#6e4c2d]" aria-hidden="true">|</span>
-                <span className={pingTone}>{pingMs === null ? 'Ping --' : `${pingMs}ms`}</span>
-              </div>
             </div>
           </div>
         </div>
@@ -576,16 +573,10 @@ export default function Hud({
             hpCount={hpCount}
             mpCount={mpCount}
             cooldowns={cooldowns}
-            hasNearbyNpc={hasNearbyNpc}
             hasNearbyDrop={hasNearbyDrop}
             onAttack={onAttack}
-            onJump={() => {
-              onTouchMove('jump', true);
-              window.setTimeout(() => onTouchMove('jump', false), 60);
-            }}
             onQuickPotion={onQuickPotion}
             onPickupNearest={onPickupNearest}
-            onInteractNearestNpc={onInteractNearestNpc}
             onOpenSkills={() => onOpenPanel('skills')}
           />
         </div>
@@ -710,6 +701,7 @@ export default function Hud({
             zoneId={zoneId}
             zoneCounts={zoneCounts}
             socialBadgeCount={socialBadgeCount}
+            eventsBadgeCount={eventsBadgeCount}
             isFullscreen={isFullscreen}
             onClose={() => setMobileMenuOpen(false)}
             onOpenPanel={onOpenPanel}
@@ -1147,6 +1139,7 @@ export default function Hud({
               { id: 'stats' as const, label: 'Nhân vật', icon: User, badge: player.potentialPoints },
               { id: 'skills' as const, label: 'Kỹ năng', icon: BookOpen, badge: player.skillPoints },
               { id: 'tasks' as const, label: 'Nhiệm vụ', icon: ScrollText, badge: 0 },
+              { id: 'events' as const, label: 'Sự kiện', icon: CalendarCheck, badge: eventsBadgeCount },
               { id: 'worldmap' as const, label: 'Bản đồ', icon: MapIcon, badge: 0 },
               { id: 'social' as const, label: 'Bạn bè', icon: Users, badge: socialBadgeCount },
               { id: 'notebook' as const, label: 'Sổ tay', icon: BookMarked, badge: 0 },
@@ -1200,14 +1193,14 @@ export default function Hud({
               {/* 5 Skill Slots with live cooldown sweep & countdown */}
               <div className="flex items-center gap-1">
                 {player.hotbar.map((stid, i) => {
-                  if (stid === null) {
+                  if (!isValidHotbarSkill(stid)) {
                     return (
                       <button
                         key={i}
                         type="button"
                         onClick={() => onOpenPanel('skills')}
                         className="relative w-10 h-10 rounded-lg nso-slot flex items-center justify-center hover:border-[#f4b942] active:scale-95 transition-transform"
-                        title={`Ô chiêu ${i + 1}`}
+                        title={`Ô chiêu ${i + 1} (Nhấn để gán chiêu thức)`}
                       >
                         <span className="text-[10px] text-[#6e523a]">—</span>
                         <span className="absolute top-0.5 left-1 text-[9px] font-num font-bold text-[#ffd97d]/85">
@@ -1271,11 +1264,12 @@ export default function Hud({
                 Nhảy
               </button>
               {(() => {
-                const primaryCd = getDesktopSkillCd(player.hotbar[0] ?? 0);
+                const primarySkillId = isValidHotbarSkill(player.hotbar[0]) ? player.hotbar[0] : 0;
+                const primaryCd = getDesktopSkillCd(primarySkillId);
                 return (
                   <button
                     type="button"
-                    onClick={() => onAttack(player.hotbar[0] ?? 0)}
+                    onClick={() => onAttack(primarySkillId)}
                     className="relative overflow-hidden nso-btn w-12 h-12 rounded-xl flex items-center justify-center active:scale-95"
                     title="Đánh (J / Enter)"
                   >

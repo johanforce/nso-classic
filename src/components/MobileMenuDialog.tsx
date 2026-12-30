@@ -2,6 +2,7 @@ import {
   Backpack,
   BookMarked,
   BookOpen,
+  CalendarCheck,
   GraduationCap,
   LogOut,
   Map as MapIcon,
@@ -23,6 +24,7 @@ interface MobileMenuDialogProps {
   zoneId: number;
   zoneCounts: number[];
   socialBadgeCount: number;
+  eventsBadgeCount?: number;
   isFullscreen: boolean;
   onClose: () => void;
   onOpenPanel: (panel: ActivePanel) => void;
@@ -38,6 +40,7 @@ export default function MobileMenuDialog({
   zoneId,
   zoneCounts,
   socialBadgeCount,
+  eventsBadgeCount = 0,
   isFullscreen,
   onClose,
   onOpenPanel,
@@ -61,6 +64,7 @@ export default function MobileMenuDialog({
     { id: 'stats', label: 'Nhân vật', icon: User, badge: player.potentialPoints },
     { id: 'skills', label: 'Kỹ năng', icon: BookOpen, badge: player.skillPoints },
     { id: 'tasks', label: 'Nhiệm vụ', icon: ScrollText, badge: 0 },
+    { id: 'events', label: 'Sự kiện', icon: CalendarCheck, badge: eventsBadgeCount },
     { id: 'worldmap', label: 'Bản đồ', icon: MapIcon, badge: 0 },
     { id: 'social', label: 'Bạn bè', icon: Users, badge: socialBadgeCount },
     { id: 'notebook', label: 'Sổ tay', icon: BookMarked, badge: 0 },

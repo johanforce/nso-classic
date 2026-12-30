@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { WebSocket } from 'ws';
 import {
   TILE_FLAGS,
+  extractSkillOption,
   getSkillCooldownMs,
   getSkillLevelData,
   getSkillManaCost,
@@ -22,19 +23,36 @@ import {
   type TradePartyState,
 } from '../shared/types.ts';
 import {
+  HIDDEN_MOTO_ACTIVE_FLAG,
+  HIDDEN_MOTO_DONE_FLAG,
+  HIDDEN_MOTO_QUEST,
+  HIDDEN_MOTO_RUMOR_FLAG,
+  HIDDEN_MOTO_TARGET,
+  HIDDEN_MOTO_UNLOCK_LEVEL,
   doesMobMatchQuest,
   getActiveQuestDef,
+  getHiddenMotoState,
   getQuestNpcMapName,
   getQuestNpcName,
   isQuestNpcMatch,
+  setHiddenMotoProgressInIds,
   type QuestDef,
   type QuestType,
 } from '../shared/tasks.ts';
-import { getRarityMeta, isEquippableItemType, rollEquipmentRarity } from '../shared/rarity.ts';
+import {
+  MAX_BAG_SLOTS,
+  MAX_ITEM_STACK,
+  getRarityMeta,
+  isEquippableItemType,
+  isStackableItemType,
+  rollEquipmentRarity,
+} from '../shared/rarity.ts';
 import {
   CLASS_SWITCH_SCROLL_ID,
   CLASS_SWITCH_SCROLL_PRICE,
+  MOTO_ITEM_ID,
   backfillMissingItemOptions,
+  consolidateStackableBag,
   createItemInstance,
   findGroundY,
   gameData,
@@ -66,6 +84,27 @@ import {
   savePrivateMessage,
   sendFriendRequest,
 } from './accounts.ts';
+import {
+  VOID_BOSS_BY_MAP_ID,
+  formatCountdown,
+  type RewardItemSpec,
+} from '../shared/events.ts';
+import {
+  buildEventsStatePayload,
+  claimBossQuestData,
+  claimDailyQuestData,
+  claimLoginRewardData,
+  clearCachedPlayerEvents,
+  finalizeVoidBossDefeat,
+  flushAllDirtyBossCycles,
+  getBossStatusSnapshot,
+  getVoidBossRuntimeIfLoaded,
+  grantOfflineCurrencyReward,
+  initVoidBossCycles,
+  recordVoidBossDamage,
+  tickBossSchedule,
+  trackDailyProgress,
+} from './events.ts';
 
 const ZONES_PER_MAP = 1;
 const TICK_MS = 100; // 10Hz server authority loop (fast, crisp, low CPU)
@@ -73,7 +112,6 @@ const SAFE_MAP_IDS = new Set([1, 10, 22, 27, 72]); // Schools & Villages
 const MAX_PK_POINTS = 10;
 const MOBS_PER_PK_DECAY = 5;
 const DUEL_STAKE_YEN = 5000;
-const MAX_BAG_SLOTS = 42;
 
 interface ClientConn {
   ws: WebSocket;
@@ -258,6 +296,16 @@ function zoneKey(mapId: number, zoneId: number): string {
 }
 
 function toPublicPlayer(p: PrivatePlayerData): PublicPlayerState {
+  const now = Date.now();
+  const effects = getActiveEffects(p);
+  const stealthEff = effects.find((e) => e.kind === 'buff' && e.buffKey === 'stealth' && e.expiresAt > now);
+  const shieldEff = effects.find(
+    (e) =>
+      e.kind === 'buff' &&
+      (e.buffKey === 'decoy' || e.buffKey === 'mana_guard' || e.buffKey === 'ice_shield' || e.buffKey === 'resist_aura') &&
+      e.expiresAt > now,
+  );
+  const cloneEff = effects.find((e) => e.kind === 'buff' && e.buffKey === 'clone' && e.expiresAt > now);
   return {
     id: p.id,
     name: p.name,
@@ -281,10 +329,14 @@ function toPublicPlayer(p: PrivatePlayerData): PublicPlayerState {
     armorTemplateId: p.armorTemplateId,
     maskTemplateId: p.maskTemplateId ?? null,
     petTemplateId: p.petTemplateId ?? null,
+    mountTemplateId: p.mountTemplateId ?? null,
     buffActiveUntil: p.buffActiveUntil,
     bossAura: p.bossAura ?? null,
     pkMode: Boolean(p.pkMode),
     pkPoints: p.pkPoints ?? 0,
+    stealthUntil: stealthEff ? stealthEff.expiresAt : 0,
+    shieldUntil: shieldEff ? shieldEff.expiresAt : 0,
+    cloneUntil: cloneEff ? cloneEff.expiresAt : 0,
     lastSkillId: p.lastSkillId,
     lastAttackAt: p.lastAttackAt,
   };
@@ -520,19 +572,6 @@ function finalizeTradeSwap(trade: InternalTradeSession): void {
     resolvedB.push({ inst, qty });
   }
 
-  // Rough bag slot check after swap
-  const removedFullA = resolvedA.filter((r) => r.qty === r.inst.quantity).length;
-  const removedFullB = resolvedB.filter((r) => r.qty === r.inst.quantity).length;
-  if (pA.bag.length - removedFullA + resolvedB.length > MAX_BAG_SLOTS) {
-    closeTradeForPlayer(pA.id, `${pA.name} không đủ ô trống hành trang!`);
-    return;
-  }
-  if (pB.bag.length - removedFullB + resolvedA.length > MAX_BAG_SLOTS) {
-    closeTradeForPlayer(pA.id, `${pB.name} không đủ ô trống hành trang!`);
-    return;
-  }
-
-  // Execute atomic swap in memory, then immediately persist both players
   const takeItems = (bag: ItemInstance[], list: Array<{ inst: ItemInstance; qty: number }>): ItemInstance[] => {
     const moved: ItemInstance[] = [];
     for (const r of list) {
@@ -557,10 +596,26 @@ function finalizeTradeSwap(trade: InternalTradeSession): void {
     return moved;
   };
 
-  const toB = takeItems(pA.bag, resolvedA);
-  const toA = takeItems(pB.bag, resolvedB);
-  for (const item of toA) pA.bag.push(item);
-  for (const item of toB) pB.bag.push(item);
+  // Dry-run trade swap to verify post-merge slot limits (<= MAX_BAG_SLOTS with 99-cap stacking) BEFORE mutating real bags
+  const simBagA = pA.bag.map((it) => ({ ...it, options: it.options.map((o) => ({ ...o })) }));
+  const simBagB = pB.bag.map((it) => ({ ...it, options: it.options.map((o) => ({ ...o })) }));
+  const simToB = takeItems(simBagA, resolvedA);
+  const simToA = takeItems(simBagB, resolvedB);
+  const nextBagA = consolidateStackableBag([...simBagA, ...simToA]);
+  const nextBagB = consolidateStackableBag([...simBagB, ...simToB]);
+
+  if (nextBagA.length > MAX_BAG_SLOTS) {
+    closeTradeForPlayer(pA.id, `${pA.name} không đủ ô trống hành trang!`);
+    return;
+  }
+  if (nextBagB.length > MAX_BAG_SLOTS) {
+    closeTradeForPlayer(pA.id, `${pB.name} không đủ ô trống hành trang!`);
+    return;
+  }
+
+  // Execute atomic swap using the verified consolidated bags
+  pA.bag = nextBagA;
+  pB.bag = nextBagB;
 
   pA.yen = pA.yen - yenA + yenB;
   pB.yen = pB.yen - yenB + yenA;
@@ -604,6 +659,283 @@ function broadcastWorld(msg: ServerWsMessage): void {
   }
 }
 
+const bossEvictTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+async function pushEventsState(playerId: string): Promise<void> {
+  const conn = allClients.get(playerId);
+  if (!conn || conn.ws.readyState !== 1) return;
+  try {
+    const events = await buildEventsStatePayload(playerId);
+    send(conn.ws, { type: 'events:state', events });
+  } catch (err) {
+    console.error('[world] pushEventsState failed:', err);
+  }
+}
+
+function broadcastEventsStateAll(): void {
+  for (const playerId of allClients.keys()) {
+    void pushEventsState(playerId);
+  }
+}
+
+function getBossLockMessage(targetMapId: number, fallbackName: string): string {
+  const snap = getBossStatusSnapshot(targetMapId);
+  if (!snap.def) return `${fallbackName} hiện đang bị phong ấn!`;
+  if (snap.status === 'defeated') {
+    return `${snap.def.name} đã bị hạ gục trong chu kỳ này! Khe nứt đã phong ấn — mở lại sau ${formatCountdown(snap.nextOpenMs - Date.now())}.`;
+  }
+  if (snap.status === 'expired') {
+    return `Thời gian sự kiện đã hết! ${fallbackName} đã phong ấn lại — mở lại sau ${formatCountdown(snap.nextOpenMs - Date.now())}.`;
+  }
+  const cycleText = snap.def.cycleType === 'monthly' ? 'Trăng Khuyết đầu tháng (Ngày 1–3)' : 'Cuối tuần (T7–CN)';
+  return `🔒 ${fallbackName} đang phong ấn! Mở theo chu kỳ ${cycleText} — còn ${formatCountdown(snap.nextOpenMs - Date.now())}.`;
+}
+
+function evictPlayersFromBossArena(bossMapId: number, reason: string): void {
+  const existingTimer = bossEvictTimers.get(bossMapId);
+  if (existingTimer) {
+    clearTimeout(existingTimer);
+    bossEvictTimers.delete(bossMapId);
+  }
+  const zone = zones.get(zoneKey(bossMapId, 0));
+  if (!zone || zone.players.size === 0) return;
+  const toneMap = getMap(22);
+  for (const conn of Array.from(zone.players.values())) {
+    joinZone(conn, 22, 0, toneMap?.spawnX ?? 168, toneMap?.spawnY ?? 288);
+    send(conn.ws, { type: 'toast', tone: 'warn', text: reason });
+  }
+}
+
+function syncVoidBossInZone(bossMapId: number): void {
+  const def = VOID_BOSS_BY_MAP_ID.get(bossMapId);
+  const zone = zones.get(zoneKey(bossMapId, 0));
+  if (!def || !zone) return;
+  const snap = getBossStatusSnapshot(bossMapId);
+  const rt = snap.runtime;
+  for (const mob of zone.mobs.values()) {
+    if (mob.levelBoss <= 0) continue;
+    mob.maxHp = rt?.maxHp ?? def.maxHp;
+    if (snap.status === 'active') {
+      mob.hp = rt ? Math.max(1, rt.currentHp) : def.maxHp;
+      mob.alive = true;
+      mob.x = mob.homeX;
+      mob.y = mob.homeY;
+      mob.targetPlayerId = null;
+      zone.mobRespawnAt.delete(mob.id);
+    } else if (snap.status === 'defeated') {
+      mob.hp = 0;
+      mob.alive = false;
+      zone.mobRespawnAt.delete(mob.id);
+    }
+    broadcastZone(zone, { type: 'mob:update', mob });
+  }
+}
+
+function grantRewardBundleToPlayer(
+  conn: ClientConn,
+  zone: ZoneState | undefined,
+  bundle: { yen?: number; luong?: number; exp?: number; items?: RewardItemSpec[] },
+  label: string,
+): void {
+  const p = conn.player;
+  const yen = bundle.yen ?? 0;
+  const luong = bundle.luong ?? 0;
+  const exp = bundle.exp ?? 0;
+  if (yen > 0) p.yen += yen;
+  if (luong > 0) p.luong += luong;
+  const itemSummary: string[] = [];
+  for (const spec of bundle.items ?? []) {
+    const added = addItemToBag(p, spec.templateId, spec.qty, { rarity: spec.rarity ?? 0 });
+    itemSummary.push(added ? `${spec.qty}x ${spec.label}` : `${spec.qty}x ${spec.label} (túi đầy)`);
+  }
+  if (exp > 0 && zone) {
+    gainExp(conn, zone, exp);
+  } else if (exp > 0) {
+    p.exp += exp;
+  }
+  send(conn.ws, {
+    type: 'toast',
+    tone: 'success',
+    text: `🎁 [${label}] +${yen.toLocaleString('vi-VN')} Yên${luong > 0 ? ` · +${luong} Lượng` : ''}${exp > 0 ? ` · +${exp.toLocaleString('vi-VN')} EXP` : ''}${itemSummary.length > 0 ? ` · ${itemSummary.join(', ')}` : ''}`,
+  });
+  send(conn.ws, { type: 'player:self', player: p });
+  persistPlayerSnapshot(p);
+}
+
+function unlockBossAuraForPlayer(
+  conn: ClientConn,
+  zone: ZoneState,
+  earnedAura: 'gold' | 'red',
+  bossName: string,
+  bossLevel: number,
+  now: number,
+): void {
+  const tp = conn.player;
+  if (tp.bossAura === 'red' && earnedAura === 'gold') return;
+  const ONE_YEAR_MS = 365 * 24 * 3600 * 1000;
+  tp.activeEffects = getActiveEffects(tp).filter((e) => e.kind !== 'boss_aura');
+  tp.bossAura = earnedAura;
+  upsertActiveEffect(tp, {
+    id: earnedAura === 'red' ? 'boss_aura_red' : 'boss_aura_gold',
+    kind: 'boss_aura',
+    name: earnedAura === 'red' ? 'Huyết Quang Boss 100' : 'Hoàng Kim Boss 50+',
+    iconId: 0,
+    hpPerTick: 0,
+    mpPerTick: 0,
+    startedAt: now,
+    expiresAt: now + ONE_YEAR_MS,
+    durationMs: ONE_YEAR_MS,
+  });
+  emitFx(zone, {
+    kind: 'levelup',
+    x: tp.x,
+    y: tp.y - 38,
+    text: earnedAura === 'red' ? 'Tóc Đỏ · Huyết Quang!' : 'Tóc Vàng · Kim Quang!',
+  });
+  send(conn.ws, {
+    type: 'toast',
+    tone: 'success',
+    text:
+      earnedAura === 'red'
+        ? `Hạ gục ${bossName} (Lv.${bossLevel})! Huyết Quang rực rỡ đã khai mở!`
+        : `Hạ gục ${bossName} (Lv.${bossLevel})! Hoàng Kim Quang đã khai mở!`,
+  });
+  send(conn.ws, { type: 'player:self', player: tp });
+  broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(tp) });
+}
+
+function handleVoidBossHit(
+  zone: ZoneState,
+  mob: MobRuntimeState,
+  playerId: string,
+  playerName: string,
+  dmg: number,
+): void {
+  const def = VOID_BOSS_BY_MAP_ID.get(zone.mapId);
+  if (!def || mob.levelBoss <= 0 || dmg <= 0) return;
+  void recordVoidBossDamage(zone.mapId, playerId, playerName, dmg, mob.hp).then((res) => {
+    if (!res || res.crossedMilestone === null) return;
+    const pct = res.crossedMilestone;
+    const topName = res.cycle.topDamagerName ?? playerName;
+    const topDmg = res.cycle.topDamage.toLocaleString('vi-VN');
+    broadcastWorld({
+      type: 'boss:banner',
+      title: `${def.name} chỉ còn ${pct}% HP!`,
+      subtitle: `Top #1 ST: ${topName} (${topDmg}) · Tại ${def.hostMapName}`,
+      tone: 'hp',
+      bossMapId: def.bossMapId,
+    });
+    broadcastWorld({
+      type: 'chat',
+      msg: {
+        id: `bosshp_${Date.now()}_${pct}`,
+        channel: 'system',
+        senderId: 'system',
+        senderName: 'Boss Hư Không',
+        text: `⚡ ${def.name} tại ${zone.map.name} chỉ còn ${pct}% máu! Top #1 sát thương: ${topName} (${topDmg}). Toàn server dồn lực kết liễu!`,
+        timestamp: Date.now(),
+      },
+    });
+    broadcastEventsStateAll();
+  });
+}
+
+function handleVoidBossDefeated(
+  zone: ZoneState,
+  mob: MobRuntimeState,
+  finisherConn: ClientConn | undefined,
+  now: number,
+): void {
+  const def = VOID_BOSS_BY_MAP_ID.get(zone.mapId);
+  if (!def) return;
+  const finisherId = finisherConn?.player.id ?? '';
+  const finisherName = finisherConn?.player.name ?? 'Ẩn danh';
+  const earnedAura = def.unlockAura ?? (mob.level >= 99 || mob.templateId === 218 ? 'red' : mob.level >= 50 ? 'gold' : undefined);
+
+  emitFx(zone, {
+    kind: 'boss_defeat',
+    x: mob.x,
+    y: mob.y,
+    classId: mob.levelBoss,
+    text: earnedAura === 'red' ? 'red' : 'gold',
+  });
+
+  void finalizeVoidBossDefeat(zone.mapId, finisherId, finisherName).then((cycle) => {
+    if (!cycle) return;
+    const topId = cycle.topDamagerId;
+    const topName = cycle.topDamagerName ?? '—';
+    const topDmg = cycle.topDamage;
+
+    // 1. Finisher reward (strictly larger than Top #1 Damage reward!)
+    if (finisherConn) {
+      const fZone = zones.get(zoneKey(finisherConn.player.mapId, finisherConn.player.zoneId));
+      grantRewardBundleToPlayer(finisherConn, fZone, def.finisherReward, `Kết liễu ${def.name}`);
+      if (earnedAura) unlockBossAuraForPlayer(finisherConn, fZone ?? zone, earnedAura, def.name, def.level, now);
+    } else if (finisherId) {
+      void grantOfflineCurrencyReward(finisherId, def.finisherReward.yen, def.finisherReward.luong, def.finisherReward.exp);
+    }
+
+    // 2. Top #1 Damage reward (stacks if same player as finisher!)
+    if (topId) {
+      const topConn = allClients.get(topId);
+      if (topConn) {
+        const tZone = zones.get(zoneKey(topConn.player.mapId, topConn.player.zoneId));
+        grantRewardBundleToPlayer(topConn, tZone, def.topDamageReward, `Top #1 ST ${def.name}`);
+        if (earnedAura) unlockBossAuraForPlayer(topConn, tZone ?? zone, earnedAura, def.name, def.level, now);
+      } else {
+        void grantOfflineCurrencyReward(topId, def.topDamageReward.yen, def.topDamageReward.luong, def.topDamageReward.exp);
+      }
+    }
+
+    // 3. Participant reward (damage >= 0.5% maxHp, excluding already-rewarded top/finisher)
+    const minShare = Math.max(10_000, Math.round(def.maxHp * 0.005));
+    for (const [pid, info] of cycle.damageMap.entries()) {
+      if (pid === finisherId || pid === topId) continue;
+      if (info.damage < minShare) continue;
+      const pConn = allClients.get(pid);
+      if (pConn) {
+        const pZone = zones.get(zoneKey(pConn.player.mapId, pConn.player.zoneId));
+        grantRewardBundleToPlayer(pConn, pZone, def.participantReward, `Tham gia ${def.name}`);
+      } else {
+        void grantOfflineCurrencyReward(pid, def.participantReward.yen, 0, def.participantReward.exp);
+      }
+    }
+
+    const finLoot = def.finisherReward.items.map((i) => `${i.qty}x ${i.label}`).join(', ');
+    broadcastWorld({
+      type: 'boss:banner',
+      title: `🏆 ${def.name} Đã Bị Tiêu Diệt!`,
+      subtitle: `Kết liễu: ${finisherName} · Top #1 ST: ${topName} (${topDmg.toLocaleString('vi-VN')})`,
+      tone: 'defeat',
+      bossMapId: def.bossMapId,
+    });
+    broadcastWorld({
+      type: 'chat',
+      msg: {
+        id: `bosskill_${now}_${def.bossMapId}`,
+        channel: 'system',
+        senderId: 'system',
+        senderName: 'Thế giới',
+        text: `🏆 [Chiến Thắng] ${def.name} (Lv.${def.level}) đã ngã xuống! Kết liễu (thưởng lớn nhất): ${finisherName} (nhận ${finLoot}) · Top #1 ST: ${topName} (${topDmg.toLocaleString('vi-VN')}). Khu Boss sẽ phong ấn lại sau 15 giây!`,
+        timestamp: now,
+      },
+    });
+    broadcastEventsStateAll();
+
+    // Lock arena and evict players after 15 seconds celebration
+    const prevTimer = bossEvictTimers.get(def.bossMapId);
+    if (prevTimer) clearTimeout(prevTimer);
+    const timer = setTimeout(() => {
+      bossEvictTimers.delete(def.bossMapId);
+      evictPlayersFromBossArena(
+        def.bossMapId,
+        `🔒 Phong ấn ${zone.map.name} đã khép lại sau khi ${def.name} bị tiêu diệt! Bạn đã được đưa về Làng Tone.`,
+      );
+    }, 15_000);
+    bossEvictTimers.set(def.bossMapId, timer);
+  });
+}
+
 function getOrCreateZone(mapId: number, zoneId: number): ZoneState | null {
   const safeZone = Math.max(0, Math.min(ZONES_PER_MAP - 1, Math.floor(zoneId)));
   const key = zoneKey(mapId, safeZone);
@@ -623,18 +955,26 @@ function getOrCreateZone(mapId: number, zoneId: number): ZoneState | null {
     219: 3200000,  // Băng Ma Quỷ Vương (Lv.92, ★★)
     218: 4000000,  // Tướng giặc (Lv.100, ★★ Supreme World Raid Boss)
   };
+  const voidDef = map.isBossArena ? VOID_BOSS_BY_MAP_ID.get(mapId) : undefined;
+  const voidRuntime = voidDef ? getVoidBossRuntimeIfLoaded(mapId) : null;
   const mobs = new Map<string, MobRuntimeState>();
   for (const spawn of map.mobs) {
     const tpl = getMobTemplate(spawn.templateId);
     if (!tpl) continue;
     const isBoss = spawn.levelBoss > 0;
+    const isVoidRaidBoss = Boolean(voidDef && isBoss);
     const bossMult = isBoss ? (spawn.levelBoss === 2 ? 8 : 4) : 1;
-    const maxHp =
-      BOSS_HP_BY_TEMPLATE[spawn.templateId] ??
-      Math.max(
-        80,
-        Math.round((spawn.templateId === 0 ? 320 : Math.max(Math.min(tpl.hp, 15000), spawn.level * 145)) * bossMult),
-      );
+    const maxHp = isVoidRaidBoss
+      ? (voidRuntime?.maxHp ?? voidDef!.maxHp)
+      : (BOSS_HP_BY_TEMPLATE[spawn.templateId] ??
+        Math.max(
+          80,
+          Math.round((spawn.templateId === 0 ? 320 : Math.max(Math.min(tpl.hp, 15000), spawn.level * 145)) * bossMult),
+        ));
+    const initHp = isVoidRaidBoss
+      ? (voidRuntime?.status === 'defeated' ? 0 : (voidRuntime ? Math.max(1, voidRuntime.currentHp) : maxHp))
+      : maxHp;
+    const initAlive = isVoidRaidBoss ? voidRuntime?.status !== 'defeated' : true;
     let groundY = spawn.y;
     if (!tpl.flying) {
       const spawnTx = Math.max(0, Math.min(map.tmw - 1, Math.floor(spawn.x / map.tileSize)));
@@ -656,9 +996,9 @@ function getOrCreateZone(mapId: number, zoneId: number): ZoneState | null {
       homeX: spawn.x,
       homeY: groundY,
       dir: Math.random() > 0.5 ? 1 : -1,
-      hp: maxHp,
+      hp: initHp,
       maxHp,
-      alive: true,
+      alive: initAlive,
       hurtAt: 0,
       attackAt: 0,
       targetPlayerId: null,
@@ -716,27 +1056,64 @@ function addItemToBag(
   player: PrivatePlayerData,
   templateId: number,
   qty: number,
-  opts?: { upgrade?: number; sys?: number; rarity?: number; options?: Array<{ id: number; param: number }> },
+  opts?: { upgrade?: number; sys?: number; rarity?: number; options?: Array<{ id: number; param: number }>; isLock?: boolean },
 ): boolean {
   const tpl = getItemTemplate(templateId);
-  if (!tpl) return false;
-  if (tpl.isUpToUp && !opts?.upgrade) {
-    const existing = player.bag.find((i) => i.templateId === templateId && i.upgrade === 0);
-    if (existing) {
-      existing.quantity += qty;
-      return true;
+  if (!tpl || qty <= 0) return false;
+  const amount = Math.max(1, Math.floor(qty));
+  const upgrade = opts?.upgrade ?? 0;
+  const isEquip = isEquippableItemType(tpl.type);
+  const finalRarity = isEquip ? (opts?.rarity ?? 0) : 0;
+  const finalLock = Boolean(opts?.isLock);
+  const hasCustomOpts = Boolean(opts?.options && opts.options.length > 0);
+
+  if (isStackableItemType(tpl.type) && upgrade === 0 && finalRarity === 0 && !hasCustomOpts) {
+    const partialSlots = player.bag.filter(
+      (i) =>
+        i.templateId === templateId &&
+        i.upgrade === 0 &&
+        (i.rarity ?? 0) === 0 &&
+        Boolean(i.isLock) === finalLock &&
+        i.options.length === 0 &&
+        i.quantity < MAX_ITEM_STACK,
+    );
+    const roomInExisting = partialSlots.reduce((sum, s) => sum + (MAX_ITEM_STACK - s.quantity), 0);
+    const overflow = Math.max(0, amount - roomInExisting);
+    const neededNewSlots = Math.ceil(overflow / MAX_ITEM_STACK);
+    if (player.bag.length + neededNewSlots > MAX_BAG_SLOTS) return false;
+
+    let remaining = amount;
+    for (const slot of partialSlots) {
+      if (remaining <= 0) break;
+      const add = Math.min(remaining, MAX_ITEM_STACK - slot.quantity);
+      slot.quantity += add;
+      remaining -= add;
     }
+    while (remaining > 0) {
+      const chunk = Math.min(remaining, MAX_ITEM_STACK);
+      player.bag.push(createItemInstance(templateId, chunk, 0, [], opts?.sys ?? 0, finalLock, 0));
+      remaining -= chunk;
+    }
+    return true;
   }
-  if (player.bag.length >= 42) return false;
+
+  // Non-stackable items (equipment) occupy 1 slot each
+  const slotCount = isEquip ? amount : 1;
+  if (player.bag.length + slotCount > MAX_BAG_SLOTS) return false;
   let finalOptions = opts?.options ?? [];
   let finalSys = opts?.sys ?? 0;
-  if (isEquippableItemType(tpl.type) && finalOptions.length === 0) {
+  if (isEquip && finalOptions.length === 0) {
     const auth = getAuthenticOptionsForTemplate(templateId);
     finalOptions = auth.options;
     if (!finalSys) finalSys = auth.sys;
   }
-  const finalRarity = isEquippableItemType(tpl.type) ? (opts?.rarity ?? 0) : 0;
-  player.bag.push(createItemInstance(templateId, qty, opts?.upgrade ?? 0, finalOptions, finalSys, false, finalRarity));
+  if (isEquip) {
+    for (let k = 0; k < amount; k++) {
+      player.bag.push(createItemInstance(templateId, 1, upgrade, finalOptions, finalSys, finalLock, finalRarity));
+    }
+  } else {
+    player.bag.push(createItemInstance(templateId, amount, upgrade, finalOptions, finalSys, finalLock, finalRarity));
+  }
   return true;
 }
 
@@ -746,7 +1123,8 @@ function gainExp(conn: ClientConn, zone: ZoneState, amount: number): void {
   const expBuffMult = getActiveEffects(p)
     .filter((e) => e.kind === 'exp_buff' && e.expiresAt > now)
     .reduce((acc, e) => Math.max(acc, e.expMult ?? 1), 1);
-  p.exp += Math.max(1, Math.round(amount * expBuffMult));
+  const passiveExpMult = 1 + (p.expBonusPct ?? 0) / 100;
+  p.exp += Math.max(1, Math.round(amount * expBuffMult * passiveExpMult));
   let leveled = false;
   let safety = 0;
   // Unlimited leveling — no level cap!
@@ -841,6 +1219,30 @@ function advanceTaskOnAction(conn: ClientConn, expectedType: QuestType): void {
     send(conn.ws, { type: 'player:self', player: p });
     persistPlayerSnapshot(p);
   }
+}
+
+function advanceHiddenMotoQuest(conn: ClientConn, mobTemplateId: number, mobLevel: number): void {
+  if (mobTemplateId === 0 || mobLevel < HIDDEN_MOTO_UNLOCK_LEVEL) return;
+  const p = conn.player;
+  const hm = getHiddenMotoState(p.task.completedIds);
+  if (hm.stage !== 'active') return;
+  const nextProgress = Math.min(HIDDEN_MOTO_TARGET, hm.progress + 1);
+  p.task.completedIds = setHiddenMotoProgressInIds(p.task.completedIds, nextProgress);
+  if (nextProgress >= HIDDEN_MOTO_TARGET) {
+    send(conn.ws, {
+      type: 'toast',
+      tone: 'success',
+      text: `🏍️ Đã đủ ${HIDDEN_MOTO_TARGET}/${HIDDEN_MOTO_TARGET} Lõi Động Cơ Cổ! Quay về gặp Thợ rèn Kenshinto để lắp ráp Xe Moto Hỏa Ảnh!`,
+    });
+  } else {
+    send(conn.ws, {
+      type: 'toast',
+      tone: 'info',
+      text: `⚙️ Nhiệm vụ ẩn · Lõi Động Cơ Cổ: ${nextProgress}/${HIDDEN_MOTO_TARGET}`,
+    });
+  }
+  send(conn.ws, { type: 'player:self', player: p });
+  persistPlayerSnapshot(p);
 }
 
 function completeCurrentTask(conn: ClientConn, rewardYen: number, rewardExp: number): void {
@@ -1003,6 +1405,31 @@ export function registerClient(ws: WebSocket, player: PrivatePlayerData): void {
   }
 
   const backfilled = backfillMissingItemOptions(player);
+  let migratedSkills = false;
+  if (player.classId > 0) {
+    const cls = getClassTemplate(player.classId);
+    if (cls) {
+      for (const stid of cls.skillTemplateIds) {
+        if (!player.skills.some((s) => s.templateId === stid)) {
+          player.skills.push({ templateId: stid, point: 0 });
+          migratedSkills = true;
+        }
+      }
+    }
+  }
+  const nextHotbar = [...(Array.isArray(player.hotbar) ? player.hotbar : []), null, null, null, null, null]
+    .slice(0, 5)
+    .map((stid) => {
+      if (stid === null || stid === undefined || stid === 0) return null;
+      const tpl = getSkillTemplate(stid);
+      const sk = player.skills.find((s) => s.templateId === stid);
+      if (!tpl || tpl.type === 0 || !sk || sk.point <= 0) return null;
+      return stid;
+    });
+  if (JSON.stringify(nextHotbar) !== JSON.stringify(player.hotbar)) {
+    player.hotbar = nextHotbar;
+    migratedSkills = true;
+  }
   const curQ = getActiveQuestDef(player.task.taskId);
   let migratedTask = false;
   if (player.task.step === 0 && player.task.count > 0) {
@@ -1014,7 +1441,7 @@ export function registerClient(ws: WebSocket, player: PrivatePlayerData): void {
   }
   recomputePlayerStats(player);
   loadPersistedEffectsForPlayer(player);
-  if (backfilled || migratedTask) persistPlayerSnapshot(player);
+  if (backfilled || migratedTask || migratedSkills) persistPlayerSnapshot(player);
   if (player.hp <= 0) player.hp = player.maxHp;
 
   const conn: ClientConn = {
@@ -1032,9 +1459,25 @@ export function registerClient(ws: WebSocket, player: PrivatePlayerData): void {
 
   player.zoneId = 0;
   player.pkMode = false;
+  let returnedFromLockedBoss = false;
+  if (VOID_BOSS_BY_MAP_ID.has(player.mapId) && getBossStatusSnapshot(player.mapId).isLocked) {
+    const tone = getMap(22);
+    player.mapId = 22;
+    player.x = tone?.spawnX ?? 168;
+    player.y = tone?.spawnY ?? 288;
+    returnedFromLockedBoss = true;
+  }
   send(ws, { type: 'auth:ok', player });
   joinZone(conn, player.mapId, 0, player.x, player.y);
   void pushSocialState(player.id);
+  void pushEventsState(player.id);
+  if (returnedFromLockedBoss) {
+    send(ws, {
+      type: 'toast',
+      tone: 'warn',
+      text: 'Khu Boss Hư Không đã phong ấn lại nên bạn đã được đưa về Làng Tone.',
+    });
+  }
 
   send(ws, {
     type: 'chat',
@@ -1059,6 +1502,7 @@ export function unregisterClient(playerId: string, ws: WebSocket): void {
     if (oppId) endDuel(duelId, oppId, playerId, `${conn.player.name} đã thoát game và thua tỷ thí.`, false);
   }
   allClients.delete(playerId);
+  clearCachedPlayerEvents(playerId);
   const zone = zones.get(zoneKey(conn.player.mapId, conn.player.zoneId));
   if (zone) {
     zone.players.delete(playerId);
@@ -1181,6 +1625,15 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
       const wp = zone.map.waypoints.find((w) => w.targetMapId === targetMapId);
       if (wp) {
         const destMap = getMap(wp.targetMapId);
+        if (destMap && (VOID_BOSS_BY_MAP_ID.has(destMap.id) ? getBossStatusSnapshot(destMap.id).isLocked : Boolean(destMap.locked))) {
+          conn.lastWaypointAt = nowWp;
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'warn',
+            text: getBossLockMessage(destMap.id, destMap.name),
+          });
+          return;
+        }
         const safe = destMap ? getSafeWaypointSpawn(destMap, wp.goX, wp.goY) : { x: wp.goX, y: wp.goY };
         conn.lastWaypointAt = nowWp;
         joinZone(conn, wp.targetMapId, p.zoneId, safe.x, safe.y);
@@ -1192,11 +1645,14 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
       const targetMapId = Number(msg.mapId);
       const destMap = getMap(targetMapId);
       if (destMap) {
-        if (destMap.locked) {
+        const isLockedNow = VOID_BOSS_BY_MAP_ID.has(destMap.id)
+          ? getBossStatusSnapshot(destMap.id).isLocked
+          : Boolean(destMap.locked);
+        if (isLockedNow) {
           send(conn.ws, {
             type: 'toast',
             tone: 'warn',
-            text: `${destMap.name} đang tạm khóa — hãy hoàn thành phó bản để mở!`,
+            text: getBossLockMessage(destMap.id, destMap.name),
           });
           return;
         }
@@ -1205,7 +1661,7 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
           type: 'toast',
           tone: destMap.isBossArena ? 'warn' : 'info',
           text: destMap.isBossArena
-            ? `Đã tiến vào ${destMap.name}! Hãy cẩn trọng trước sức mạnh của Boss.`
+            ? `⚡ Đã bước qua Khe Nứt Hư Không vào ${destMap.name}! Toàn server hợp sức tiêu diệt Boss!`
             : `Đã đến ${destMap.name}.`,
         });
       }
@@ -1352,7 +1808,7 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
     case 'shop:buy': {
       const storeType = Number(msg.storeType);
       const templateId = Number(msg.templateId);
-      const qty = Math.max(1, Math.min(50, Math.floor(Number(msg.quantity) || 1)));
+      const qty = Math.max(1, Math.min(MAX_ITEM_STACK, Math.floor(Number(msg.quantity) || 1)));
       const store = getStore(storeType);
       const entry = store.find((e) => e.templateId === templateId);
       if (!entry) return;
@@ -1382,7 +1838,7 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
       const isEquip = isEquippableItemType(tpl.type);
       const rarity = isEquip ? Math.max(0, Math.min(6, Math.floor(Number(msg.rarity) || 0))) : 0;
       const upgrade = isEquip ? Math.max(0, Math.min(16, Math.floor(Number(msg.upgrade) || 0))) : 0;
-      const qty = isEquip ? 1 : Math.max(1, Math.min(50, Math.floor(Number(msg.quantity) || 1)));
+      const qty = isEquip ? 1 : Math.max(1, Math.min(MAX_ITEM_STACK, Math.floor(Number(msg.quantity) || 1)));
       const ok = addItemToBag(p, tpl.id, qty, { rarity, upgrade });
       if (!ok) {
         send(conn.ws, { type: 'toast', tone: 'warn', text: 'Hành trang đã đầy (tối đa 42 ô)! Hãy bán bớt vật phẩm.' });
@@ -1494,6 +1950,7 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
         });
       }
       advanceTaskOnAction(conn, 'upgrade');
+      void trackDailyProgress(p.id, { upgrades: 1 }).then(() => pushEventsState(p.id));
       persistPlayerSnapshot(p);
       break;
     }
@@ -1519,27 +1976,37 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
       const stid = Number(msg.skillTemplateId);
       if (p.skillPoints <= 0) return;
       const tpl = getSkillTemplate(stid);
-      if (!tpl) return;
-      if (tpl.classId !== p.classId && stid !== 0) return;
+      if (!tpl || tpl.maxPoint <= 0 || stid === 0) return;
+      if (tpl.classId !== p.classId) return;
 
       let sk = p.skills.find((s) => s.templateId === stid);
       if (!sk) {
         sk = { templateId: stid, point: 0 };
         p.skills.push(sk);
       }
+      const reqLv = getSkillLevelData(tpl, 1)?.level ?? 1;
+      if (sk.point <= 0 && p.level < reqLv) {
+        send(conn.ws, {
+          type: 'toast',
+          tone: 'warn',
+          text: `Cần đạt cấp ${reqLv} mới học được ${tpl.name}!`,
+        });
+        return;
+      }
       if (sk.point >= Math.max(1, tpl.maxPoint)) return;
       sk.point += 1;
       p.skillPoints -= 1;
 
-      // Auto bind to first empty hotbar slot if active skill
-      if (tpl.type !== 0 && !p.hotbar.includes(stid)) {
-        const emptySlot = p.hotbar.findIndex((x) => x === null);
-        if (emptySlot !== -1) p.hotbar[emptySlot] = stid;
-      }
-
       recomputePlayerStats(p);
       send(conn.ws, { type: 'player:self', player: p });
-      send(conn.ws, { type: 'toast', tone: 'success', text: `Đã tăng ${tpl.name} lên cấp ${sk.point}!` });
+      send(conn.ws, {
+        type: 'toast',
+        tone: 'success',
+        text:
+          tpl.type === 0
+            ? `Đã tăng bị động ${tpl.name} lên cấp ${sk.point}!`
+            : `Đã tăng ${tpl.name} lên cấp ${sk.point}! Chọn ô [1-5] để gán vào thanh kỹ năng.`,
+      });
       persistPlayerSnapshot(p);
       break;
     }
@@ -1548,7 +2015,21 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
       const slot = Number(msg.slot);
       const stid = msg.skillTemplateId === null ? null : Number(msg.skillTemplateId);
       if (slot < 0 || slot > 4) return;
-      if (stid !== null && !p.skills.some((s) => s.templateId === stid && s.point > 0)) return;
+      if (stid !== null) {
+        if (stid === 0) return;
+        const tpl = getSkillTemplate(stid);
+        if (!tpl || tpl.type === 0) {
+          send(conn.ws, { type: 'toast', tone: 'warn', text: 'Chiêu bị động tự kích hoạt, không cần gán vào thanh kỹ năng.' });
+          return;
+        }
+        if (!p.skills.some((s) => s.templateId === stid && s.point > 0)) {
+          send(conn.ws, { type: 'toast', tone: 'warn', text: 'Hãy cộng điểm cho kỹ năng này trước khi gán vào thanh chiêu!' });
+          return;
+        }
+        for (let i = 0; i < p.hotbar.length; i++) {
+          if (p.hotbar[i] === stid) p.hotbar[i] = null;
+        }
+      }
       p.hotbar[slot] = stid;
       send(conn.ws, { type: 'player:self', player: p });
       persistPlayerSnapshot(p);
@@ -1592,7 +2073,7 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
         const spentOnOld = p.skills
           .filter((s) => s.templateId !== 0)
           .reduce((sum, s) => sum + Math.max(0, s.point), 0);
-        p.skillPoints += Math.max(0, spentOnOld - 1);
+        p.skillPoints += Math.max(0, spentOnOld);
         // Safely return old weapon to bag (or drop at feet if bag is full)
         const oldWpn = p.equipment['1'];
         if (oldWpn) {
@@ -1616,21 +2097,14 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
       const wpn = createItemInstance(wpnId, 1, 0, [{ id: 0, param: 60 }, { id: 10, param: 8 }], classId, true);
       p.equipment['1'] = wpn;
 
-      // Unlock class skills exclusively for the chosen school
+      // Unlock full 14-skill school tree at point=0; hotbar remains empty until player spends points & binds!
       p.skills = [{ templateId: 0, point: 1 }];
-      const firstSkills = cls.skillTemplateIds.slice(0, 6);
-      firstSkills.forEach((stid, i) => {
-        p.skills.push({ templateId: stid, point: i === 0 ? 1 : 0 });
-      });
-      p.hotbar = [
-        firstSkills[0] ?? 0,
-        firstSkills[1] ?? null,
-        firstSkills[2] ?? null,
-        firstSkills[3] ?? null,
-        0,
-      ];
+      for (const stid of cls.skillTemplateIds) {
+        p.skills.push({ templateId: stid, point: 0 });
+      }
+      p.hotbar = [null, null, null, null, null];
       if (!isSwitching) {
-        p.skillPoints += 4;
+        p.skillPoints += 5;
         p.potentialPoints += 10;
       }
 
@@ -1744,6 +2218,123 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
         }
         grantNpcQuestAssist(conn, zone, q);
         completeCurrentTask(conn, q.rewardYen, q.rewardExp);
+      } else if (action === 'hidden_clue') {
+        const activeNpcId = msg.npcId !== undefined ? Number(msg.npcId) : conn.lastNpcId ?? -1;
+        const umayakiHere = (activeNpcId === 7 || activeNpcId === 8) && zone.map.npcs.some((n) => n.id === 7 || n.id === 8);
+        if (!umayakiHere) return;
+        const tpl = getNpcTemplate(activeNpcId);
+        if (p.level < HIDDEN_MOTO_UNLOCK_LEVEL) {
+          send(conn.ws, {
+            type: 'npc:dialog',
+            dialog: {
+              npcId: activeNpcId,
+              name: tpl?.name ?? 'Umayaki',
+              greeting: `Haha, con tinh ý đấy ${p.name}! Đúng là có lời đồn về một "chiến mã thép không cần ăn cỏ" chạy nhanh như gió, nhưng công thức chế tạo rất nguy hiểm. Hãy đạt cấp ${HIDDEN_MOTO_UNLOCK_LEVEL} rồi quay lại hỏi ta nhé!`,
+              options: [{ id: 'close', label: 'Tôi hiểu rồi', action: 'close' }],
+            },
+          });
+          return;
+        }
+        if (!p.task.completedIds.includes(HIDDEN_MOTO_RUMOR_FLAG)) {
+          p.task.completedIds.push(HIDDEN_MOTO_RUMOR_FLAG);
+          send(conn.ws, { type: 'player:self', player: p });
+          persistPlayerSnapshot(p);
+        }
+        send(conn.ws, {
+          type: 'npc:dialog',
+          dialog: {
+            npcId: activeNpcId,
+            name: tpl?.name ?? 'Umayaki',
+            greeting: `🤫 Nói nhỏ thôi nhé! Ta nghe đồn Thợ rèn Kenshinto ở Làng Kojin (hoặc Làng Tone / Động Thủy Thạch) đang cất giấu một "Bản vẽ Động Cơ Cổ". Ông ấy cần lõi năng lượng từ quái vật mạnh mới rèn nổi chiến mã hai bánh biết gầm rú!\n\nHãy tới gặp Kenshinto và hỏi thẳng về "Bản vẽ Động Cơ Cổ"!`,
+            options: [
+              { id: 'go_kojin', label: 'Tới Làng Kojin gặp Kenshinto', action: 'travel', mapId: 10 },
+              { id: 'close', label: 'Đóng', action: 'close' },
+            ],
+          },
+        });
+      } else if (action === 'hidden_accept') {
+        const activeNpcId = msg.npcId !== undefined ? Number(msg.npcId) : conn.lastNpcId ?? -1;
+        const kenshintoHere = activeNpcId === 6 && zone.map.npcs.some((n) => n.id === 6);
+        if (!kenshintoHere) return;
+        const hm = getHiddenMotoState(p.task.completedIds);
+        if (hm.stage !== 'locked') {
+          send(conn.ws, { type: 'npc:dialog', dialog: buildNpcDialog(6, p) });
+          return;
+        }
+        if (p.level < HIDDEN_MOTO_UNLOCK_LEVEL) {
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'warn',
+            text: `Cần đạt Lv.${HIDDEN_MOTO_UNLOCK_LEVEL} mới đủ sức thu thập Lõi Động Cơ Cổ cho Kenshinto!`,
+          });
+          return;
+        }
+        if (!p.task.completedIds.includes(HIDDEN_MOTO_RUMOR_FLAG)) {
+          p.task.completedIds.push(HIDDEN_MOTO_RUMOR_FLAG);
+        }
+        if (!p.task.completedIds.includes(HIDDEN_MOTO_ACTIVE_FLAG)) {
+          p.task.completedIds.push(HIDDEN_MOTO_ACTIVE_FLAG);
+        }
+        p.task.completedIds = setHiddenMotoProgressInIds(p.task.completedIds, 0);
+        emitFx(zone, { kind: 'levelup', x: p.x, y: p.y - 42, text: 'Mở Nhiệm Vụ Ẩn!' });
+        send(conn.ws, {
+          type: 'toast',
+          tone: 'success',
+          text: `✨ Đã mở khóa Nhiệm vụ ẩn: ${HIDDEN_MOTO_QUEST.name}! Hạ ${HIDDEN_MOTO_TARGET} quái Lv.15+ để thu thập Lõi Động Cơ Cổ.`,
+        });
+        send(conn.ws, { type: 'player:self', player: p });
+        persistPlayerSnapshot(p);
+      } else if (action === 'hidden_complete') {
+        const activeNpcId = msg.npcId !== undefined ? Number(msg.npcId) : conn.lastNpcId ?? -1;
+        const kenshintoHere = activeNpcId === 6 && zone.map.npcs.some((n) => n.id === 6);
+        if (!kenshintoHere) return;
+        const hm = getHiddenMotoState(p.task.completedIds);
+        if (hm.stage !== 'ready') {
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'warn',
+            text: `Cần đủ ${HIDDEN_MOTO_TARGET} Lõi Động Cơ Cổ (${hm.progress}/${HIDDEN_MOTO_TARGET}) trước khi lắp ráp Xe Moto!`,
+          });
+          return;
+        }
+        const motoOpts = getAuthenticOptionsForTemplate(MOTO_ITEM_ID);
+        const granted = addItemToBag(p, MOTO_ITEM_ID, 1, {
+          rarity: 6,
+          upgrade: 0,
+          options: motoOpts.options,
+          sys: 0,
+          isLock: true,
+        });
+        if (!granted) {
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'warn',
+            text: 'Hành trang đã đầy! Hãy dọn trống ít nhất 1 ô rồi quay lại nhận Xe Moto Hỏa Ảnh.',
+          });
+          return;
+        }
+        if (!p.task.completedIds.includes(HIDDEN_MOTO_DONE_FLAG)) {
+          p.task.completedIds.push(HIDDEN_MOTO_DONE_FLAG);
+        }
+        p.yen += HIDDEN_MOTO_QUEST.rewardYen;
+        emitFx(zone, { kind: 'levelup', x: p.x, y: p.y - 44, text: 'Xe Moto Hỏa Ảnh!' });
+        send(conn.ws, {
+          type: 'toast',
+          tone: 'success',
+          text: `🏍️ Chúc mừng! Bạn đã nhận [Vàng] Xe Moto Hỏa Ảnh (+25.000 Yên, +30.000 EXP)! Mở Hành trang để trang bị ngay.`,
+        });
+        broadcastWorld({
+          type: 'chat',
+          msg: {
+            id: `moto_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+            channel: 'system',
+            senderId: 'system',
+            senderName: 'Bí mật',
+            text: `🏍️ ${p.name} đã khám phá Nhiệm vụ ẩn của Kenshinto và chế tạo thành công [Vàng] Xe Moto Hỏa Ảnh!`,
+            timestamp: Date.now(),
+          },
+        });
+        gainExp(conn, zone, HIDDEN_MOTO_QUEST.rewardExp);
       }
       break;
     }
@@ -2147,6 +2738,50 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
       broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
       break;
     }
+
+    // --- Events: 7-Day Login, Daily Quests, Weekly & Monthly Void Boss Quests ---
+    case 'events:get': {
+      void pushEventsState(p.id);
+      break;
+    }
+
+    case 'events:claimLogin': {
+      void claimLoginRewardData(p).then((res) => {
+        if (!res.ok) {
+          send(conn.ws, { type: 'toast', tone: 'warn', text: res.reason });
+          return;
+        }
+        grantRewardBundleToPlayer(conn, zone, res.reward, `Điểm danh Ngày ${res.day}`);
+        void pushEventsState(p.id);
+      });
+      break;
+    }
+
+    case 'events:claimDaily': {
+      const questId = String(msg.questId || '');
+      void claimDailyQuestData(p, questId).then((res) => {
+        if (!res.ok) {
+          send(conn.ws, { type: 'toast', tone: 'warn', text: res.reason });
+          return;
+        }
+        grantRewardBundleToPlayer(conn, zone, res.quest, `NV Ngày: ${res.quest.title}`);
+        void pushEventsState(p.id);
+      });
+      break;
+    }
+
+    case 'events:claimBossQuest': {
+      const cycleType = msg.cycleType === 'monthly' ? 'monthly' : 'weekly';
+      void claimBossQuestData(p, cycleType).then((res) => {
+        if (!res.ok) {
+          send(conn.ws, { type: 'toast', tone: 'warn', text: res.reason });
+          return;
+        }
+        grantRewardBundleToPlayer(conn, zone, res.def, res.def.title);
+        void pushEventsState(p.id);
+      });
+      break;
+    }
   }
 }
 
@@ -2424,30 +3059,195 @@ function handleAttack(conn: ClientConn, zone: ZoneState, skillTemplateId: number
   }
 
   const wasInAir = p.state === 'jump' || p.state === 'fall';
+  const prevAttackAt = p.lastAttackAt;
+  const pt = Math.max(1, skillState.point || 1);
   p.mp -= manaCost;
   conn.cooldowns.set(skillTemplateId, now + cdMs);
   p.lastSkillId = skillTemplateId;
   p.lastAttackAt = now;
   p.state = 'attack';
 
-  // Buff skill
+  const supportMult = 1 + (p.supportBonusPct ?? 0) / 100;
+
+  // --- Type 2: School Buff / Support Skills matching exact Vietnamese descriptions ---
   if (skillTpl && skillTpl.type === 2) {
-    const buffDuration = 20000;
-    p.buffActiveUntil = now + buffDuration;
-    upsertActiveEffect(p, {
-      id: 'class_buff',
+    let durationMs = 20000;
+    let buffEffect: ActiveEffect = {
+      id: `skill_buff_${skillTemplateId}`,
       kind: 'buff',
       name: skillTpl.name || 'Tăng lực',
       iconId: skillTpl.iconId || 0,
+      templateId: skillTemplateId,
       hpPerTick: 0,
       mpPerTick: 0,
-      atkMult: 1.2,
+      atkPctBonus: 20,
       startedAt: now,
-      expiresAt: now + buffDuration,
-      durationMs: buffDuration,
-    });
+      expiresAt: now + durationMs,
+      durationMs,
+    };
+    let toastFx = `${skillTpl.name}!`;
+    let shareToAllies = false;
+
+    switch (skillTemplateId) {
+      case 6: // Raikou (Kiếm 35): Tàng hình + chí mạng đòn đầu
+        durationMs = 12000 + pt * 1500;
+        buffEffect = {
+          ...buffEffect,
+          buffKey: 'stealth',
+          atkPctBonus: 12 + pt * 3,
+          critNextAttack: true,
+          expiresAt: now + durationMs,
+          durationMs,
+        };
+        toastFx = `Ẩn thân · Chí mạng kế tiếp!`;
+        break;
+      case 13: // Taiyoutama (Phi tiêu 25): Vòng lửa thiêu đốt xung quanh
+        durationMs = 18000 + pt * 1500;
+        buffEffect = {
+          ...buffEffect,
+          buffKey: 'burn_aura',
+          atkPctBonus: 12 + pt * 2,
+          burnAuraDmg: Math.max(15, Math.round(p.atk * (0.28 + pt * 0.04))),
+          expiresAt: now + durationMs,
+          durationMs,
+        };
+        toastFx = `Vòng lửa thiêu đốt (${Math.round(durationMs / 1000)}s)!`;
+        break;
+      case 15: // Hoshitama (Phi tiêu 35): Ẩn thân + hồi HP & MP
+        durationMs = 14000 + pt * 1500;
+        buffEffect = {
+          ...buffEffect,
+          buffKey: 'stealth',
+          atkPctBonus: 10,
+          hpPerTick: Math.round((28 + pt * 12) * supportMult),
+          mpPerTick: Math.round((20 + pt * 10) * supportMult),
+          expiresAt: now + durationMs,
+          durationMs,
+        };
+        toastFx = `Ẩn thân hồi sinh lực!`;
+        break;
+      case 22: // Aoiame (Kunai 25): Khúc gỗ thế thân chịu sát thương thay bản thân
+        durationMs = 18000;
+        buffEffect = {
+          ...buffEffect,
+          buffKey: 'decoy',
+          atkPctBonus: 0,
+          absorbCharges: 2 + Math.floor(pt / 2),
+          dmgReductionPct: 50,
+          expiresAt: now + durationMs,
+          durationMs,
+        };
+        toastFx = `Thế thân (${buffEffect.absorbCharges} lần)!`;
+        break;
+      case 31: // Sogekihei (Cung 25): Tiêu tốn MP giảm sát thương quái đánh vào bản thân
+        durationMs = 25000;
+        buffEffect = {
+          ...buffEffect,
+          buffKey: 'mana_guard',
+          atkPctBonus: 8,
+          dmgReductionPct: 24 + pt * 4,
+          expiresAt: now + durationMs,
+          durationMs,
+        };
+        toastFx = `Khiên Chakra -${buffEffect.dmgReductionPct}% ST!`;
+        break;
+      case 33: { // Joutenhitomi (Cung 35): Tăng mạnh tấn công nhưng bản thân chịu tổn thương
+        durationMs = 18000;
+        const selfCost = Math.min(Math.max(0, p.hp - 1), Math.round(p.maxHp * 0.14));
+        if (selfCost > 0) {
+          p.hp -= selfCost;
+          emitFx(zone, { kind: 'damage', x: p.x, y: p.y - 34, text: `-${selfCost}` });
+        }
+        buffEffect = {
+          ...buffEffect,
+          buffKey: 'berserk',
+          atkPctBonus: 36 + pt * 6,
+          expiresAt: now + durationMs,
+          durationMs,
+        };
+        toastFx = `Cuồng công +${buffEffect.atkPctBonus}%!`;
+        break;
+      }
+      case 47: // Suishou (Quạt 15): Hồi HP mỗi giây cho bản thân & đồng đội
+        durationMs = 15000;
+        shareToAllies = true;
+        buffEffect = {
+          ...buffEffect,
+          buffKey: 'heal_aura',
+          atkPctBonus: 0,
+          hpPerTick: Math.round((36 + pt * 16) * supportMult),
+          expiresAt: now + durationMs,
+          durationMs,
+        };
+        toastFx = `Hồi HP +${buffEffect.hpPerTick * 2}/s!`;
+        break;
+      case 51: // Hayatemi (Quạt 35): Tăng đồng thời tấn công & phòng thủ cho bản thân & đồng đội
+        durationMs = 25000;
+        shareToAllies = true;
+        buffEffect = {
+          ...buffEffect,
+          buffKey: 'team_aura',
+          atkPctBonus: Math.round((18 + pt * 4) * supportMult),
+          defPctBonus: Math.round((22 + pt * 5) * supportMult),
+          expiresAt: now + durationMs,
+          durationMs,
+        };
+        toastFx = `Chiến ca +${buffEffect.atkPctBonus}% Công/+${buffEffect.defPctBonus}% Thủ!`;
+        break;
+      case 52: // Bousouhayate (Quạt 40): Giảm hiệu ứng bất lợi & tăng kháng cho bản thân & đồng đội
+        durationMs = 25000;
+        shareToAllies = true;
+        buffEffect = {
+          ...buffEffect,
+          buffKey: 'resist_aura',
+          atkPctBonus: 0,
+          resistBonus: Math.round((35 + pt * 8) * supportMult),
+          dmgReductionPct: Math.min(40, Math.round((14 + pt * 2) * supportMult)),
+          expiresAt: now + durationMs,
+          durationMs,
+        };
+        toastFx = `Kháng hiệu ứng +${buffEffect.resistBonus}!`;
+        break;
+      case 58: // Totaaigo (Cung 60): Vòng băng bảo vệ bản thân
+        durationMs = 24000;
+        buffEffect = {
+          ...buffEffect,
+          buffKey: 'ice_shield',
+          atkPctBonus: 10 + pt,
+          defPctBonus: 25 + pt * 3,
+          dmgReductionPct: Math.min(48, 22 + pt * 2),
+          expiresAt: now + durationMs,
+          durationMs,
+        };
+        toastFx = `Vòng Băng Hộ Thân!`;
+        break;
+      case 67:
+      case 68:
+      case 69:
+      case 70:
+      case 71:
+      case 72: // Kage Bunshin (Lv.90): Phân thân hoàn hảo
+        durationMs = 30000;
+        buffEffect = {
+          ...buffEffect,
+          buffKey: 'clone',
+          atkPctBonus: 32 + pt * 4,
+          evasionBonus: 18 + pt * 5,
+          resistBonus: 20 + pt * 4,
+          expiresAt: now + durationMs,
+          durationMs,
+        };
+        toastFx = `Ảnh Phân Thân (+${buffEffect.atkPctBonus}% Công)!`;
+        break;
+    }
+
+    p.buffActiveUntil = Math.max(p.buffActiveUntil, now + durationMs);
+    upsertActiveEffect(p, buffEffect);
     recomputePlayerStats(p);
-    p.hp = Math.min(p.maxHp, p.hp + Math.round(p.maxHp * 0.15));
+    if (skillTemplateId === 47) {
+      p.hp = Math.min(p.maxHp, p.hp + Math.round(p.maxHp * 0.12));
+    }
+
     emitFx(zone, {
       kind: 'skill',
       x: p.x,
@@ -2459,8 +3259,103 @@ function handleAttack(conn: ClientConn, zone: ZoneState, skillTemplateId: number
       inAir: wasInAir,
       text: getClassPrimaryColor(p.classId),
     });
-    emitFx(zone, { kind: 'heal', x: p.x, y: p.y - 44, text: 'Tăng lực +20% (20s)!' });
+    emitFx(zone, { kind: 'heal', x: p.x, y: p.y - 44, text: toastFx });
+
+    // Share Quạt support buffs with nearby friendly players within dx/dy
+    if (shareToAllies) {
+      const allyRangeX = Math.max(120, (levelData?.dx ?? 90) * 1.5);
+      const allyRangeY = Math.max(110, (levelData?.dy ?? 90) * 1.5);
+      const maxAllies = Math.max(1, (levelData?.maxFight ?? 3) - 1);
+      const allies = Array.from(zone.players.values())
+        .filter((c) => c.player.id !== p.id && c.player.hp > 0 && !c.player.pkMode)
+        .filter((c) => Math.abs(c.player.x - p.x) <= allyRangeX && Math.abs(c.player.y - p.y) <= allyRangeY)
+        .slice(0, maxAllies);
+      for (const allyConn of allies) {
+        const ap = allyConn.player;
+        ap.buffActiveUntil = Math.max(ap.buffActiveUntil, now + durationMs);
+        upsertActiveEffect(ap, { ...buffEffect, id: `${buffEffect.id}_ally` });
+        recomputePlayerStats(ap);
+        emitFx(zone, { kind: 'heal', x: ap.x, y: ap.y - 40, text: `${skillTpl.name} (+Đồng đội)` });
+        send(allyConn.ws, { type: 'player:self', player: ap });
+        broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(ap) });
+      }
+    }
+
     broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+    send(conn.ws, { type: 'player:self', player: p });
+    return;
+  }
+
+  // --- Type 4: Kusenmono (#49 Quạt 25) - Revive exhausted ally + grant evasion ---
+  if (skillTpl && skillTpl.type === 4) {
+    const revRangeX = Math.max(130, (levelData?.dx ?? 80) * 1.6);
+    const revRangeY = Math.max(110, (levelData?.dy ?? 80) * 1.6);
+    const deadAlly = Array.from(zone.players.values()).find(
+      (c) =>
+        c.player.id !== p.id &&
+        c.player.hp <= 0 &&
+        Math.abs(c.player.x - p.x) <= revRangeX &&
+        Math.abs(c.player.y - p.y) <= revRangeY,
+    );
+    const evaDuration = 15000;
+    const evaBonus = Math.round((18 + pt * 5) * supportMult);
+
+    emitFx(zone, {
+      kind: 'skill',
+      x: p.x,
+      y: p.y,
+      skillId: skillTemplateId,
+      classId: p.classId,
+      dir: p.dir,
+      playerId: p.id,
+      inAir: wasInAir,
+      text: getClassPrimaryColor(p.classId),
+    });
+
+    if (deadAlly) {
+      const ap = deadAlly.player;
+      ap.hp = Math.max(1, Math.round(ap.maxHp * 0.65));
+      ap.mp = Math.max(1, Math.round(ap.maxMp * 0.5));
+      ap.state = 'stand';
+      ap.buffActiveUntil = Math.max(ap.buffActiveUntil, now + evaDuration);
+      upsertActiveEffect(ap, {
+        id: 'revive_evasion',
+        kind: 'buff',
+        name: 'Hồi sinh · Né tránh',
+        iconId: skillTpl.iconId || 0,
+        hpPerTick: 0,
+        mpPerTick: 0,
+        evasionBonus: evaBonus,
+        startedAt: now,
+        expiresAt: now + evaDuration,
+        durationMs: evaDuration,
+      });
+      recomputePlayerStats(ap);
+      emitFx(zone, { kind: 'heal', x: ap.x, y: ap.y - 42, text: `Hồi sinh! +${evaBonus} Né` });
+      send(deadAlly.ws, { type: 'toast', tone: 'success', text: `Bạn đã được ${p.name} hồi sinh!` });
+      send(deadAlly.ws, { type: 'player:self', player: ap });
+      broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(ap) });
+      send(conn.ws, { type: 'toast', tone: 'success', text: `Đã hồi sinh ${ap.name}!` });
+    } else {
+      const selfHeal = Math.round(p.maxHp * 0.22 * supportMult);
+      p.hp = Math.min(p.maxHp, p.hp + selfHeal);
+      p.buffActiveUntil = Math.max(p.buffActiveUntil, now + evaDuration);
+      upsertActiveEffect(p, {
+        id: 'revive_evasion',
+        kind: 'buff',
+        name: skillTpl.name,
+        iconId: skillTpl.iconId || 0,
+        hpPerTick: 0,
+        mpPerTick: 0,
+        evasionBonus: evaBonus,
+        startedAt: now,
+        expiresAt: now + evaDuration,
+        durationMs: evaDuration,
+      });
+      recomputePlayerStats(p);
+      emitFx(zone, { kind: 'heal', x: p.x, y: p.y - 42, text: `+${selfHeal} HP · +${evaBonus} Né` });
+      broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+    }
     send(conn.ws, { type: 'player:self', player: p });
     return;
   }
@@ -2474,8 +3369,9 @@ function handleAttack(conn: ClientConn, zone: ZoneState, skillTemplateId: number
     p.classId === 5 ? 148 : // Đao: wide heavy cleave
     p.classId === 1 ? 132 : // Kiếm: balanced slash
     120; // Kunai / basic: quick close strike
-  const rangeX = Math.max(baseRangeX, Math.min(360, (levelData?.dx ?? 100) * 1.45));
-  const rangeY = Math.max(96, Math.min(190, (levelData?.dy ?? 80) * 1.45));
+  const dashExtraRange = skillTemplateId === 42 ? 120 : 0; // Aisubaagu wind-dash close-in
+  const rangeX = Math.max(baseRangeX, Math.min(360, (levelData?.dx ?? 100) * 1.45)) + dashExtraRange;
+  const rangeY = Math.max(96, Math.min(200, (levelData?.dy ?? 80) * 1.45));
   const maxTargets = Math.max(1, Math.min(6, levelData?.maxFight ?? (skillTpl?.type === 3 ? 4 : 1)));
 
   // Find candidate alive mobs inside range (prioritize targeted mob)
@@ -2511,7 +3407,24 @@ function handleAttack(conn: ClientConn, zone: ZoneState, skillTemplateId: number
     p.dir = pvpTargets[0].player.x >= p.x ? 1 : -1;
   }
 
+  // #42 Aisubaagu (Đao 35): Dịch phong thuật nhanh chóng áp sát mục tiêu trước khi chém
   const primaryFxTarget = candidates[0] ?? pvpTargets[0]?.player ?? null;
+  if (skillTemplateId === 42 && primaryFxTarget) {
+    const destX = Math.max(24, Math.min(zone.map.tmw * zone.map.tileSize - 24, primaryFxTarget.x - p.dir * 26));
+    p.x = destX;
+    p.y = findGroundY(zone.map, destX, Math.max(0, primaryFxTarget.y - 12));
+    broadcastZone(zone, {
+      type: 'player:moved',
+      playerId: p.id,
+      x: p.x,
+      y: p.y,
+      vx: 0,
+      vy: 0,
+      dir: p.dir,
+      state: 'attack',
+    });
+  }
+
   const fxHitTargets = [
     ...candidates.map((m) => ({ x: m.x, y: m.y })),
     ...pvpTargets.map((c) => ({ x: c.player.x, y: c.player.y })),
@@ -2533,138 +3446,109 @@ function handleAttack(conn: ClientConn, zone: ZoneState, skillTemplateId: number
     text: getClassPrimaryColor(p.classId),
   });
 
-  const skillMult = skillTemplateId === 0 ? 1 : 1.35 + (skillState.point - 1) * 0.18;
+  // Extract authentic offensive power scaling from skill level options
+  let optPctBonus = 0;
+  let optFlatBonus = 0;
+  for (const rawOpt of levelData?.options ?? []) {
+    const opt = extractSkillOption(rawOpt);
+    if (!opt) continue;
+    if (opt.id === 0 || opt.id === 1 || opt.id === 33) optPctBonus += opt.param;
+    else if (opt.id === 2 || opt.id === 3 || opt.id === 4 || opt.id === 11) optFlatBonus += opt.param;
+  }
+
+  // First-strike passive (#55 Pawaraikou) + Stealth ambush guaranteed crit (#6 Raikou)
+  const isFirstStrike = (p.firstStrikePct ?? 0) > 0 && now - prevAttackAt > 3500;
+  const firstStrikeMult = isFirstStrike ? 1 + (p.firstStrikePct ?? 0) / 100 : 1;
+
+  const activeList = getActiveEffects(p);
+  const stealthCritIdx = activeList.findIndex(
+    (e) => e.kind === 'buff' && e.buffKey === 'stealth' && e.critNextAttack && e.expiresAt > now,
+  );
+  const forceCritFromStealth = stealthCritIdx !== -1;
+  if (forceCritFromStealth && (candidates.length > 0 || pvpTargets.length > 0)) {
+    // Breaking stealth on ambush strike triggers guaranteed crit and reveals player
+    activeList.splice(stealthCritIdx, 1);
+    recomputePlayerStats(p);
+  }
+  const hasBurnAura = activeList.some(
+    (e) => e.kind === 'buff' && e.buffKey === 'burn_aura' && e.expiresAt > now,
+  );
+
+  // Explicit multi-hit combo counts per NSO skill descriptions (#3: 3 nhát, #12/#16/#39/#64: 2 đòn)
+  const comboHits =
+    skillTemplateId === 3 ? 3 :
+    skillTemplateId === 12 || skillTemplateId === 16 || skillTemplateId === 39 || skillTemplateId === 64 ? 2 :
+    1;
+
+  const skillMult =
+    skillTemplateId === 0
+      ? 1
+      : Math.max(1.25, 1.25 + (pt - 1) * 0.14 + Math.min(1.6, optPctBonus / 180));
 
   for (const mob of candidates) {
-    // Accuracy (Chính xác) reduces the small base miss chance on higher-level mobs
     const missChance = Math.max(0, Math.min(18, (mob.level - p.level) * 0.6 - (p.accuracy ?? 0) * 0.08));
     if (missChance > 0 && Math.random() * 100 < missChance) {
       emitFx(zone, { kind: 'miss', x: mob.x, y: mob.y - 34, text: 'Né!' });
       continue;
     }
-    const isCrit = Math.random() * 100 < p.crit;
-    const variance = 0.88 + Math.random() * 0.24;
+    const isCrit = forceCritFromStealth || Math.random() * 100 < p.crit;
+    const variance = 0.9 + Math.random() * 0.2;
     const mobDef = mob.level * 1.4;
     const critMult = isCrit ? 1.85 + (p.critDmgBonus ?? 0) / 100 : 1;
-    const rawDmg = Math.max(8, (p.atk * skillMult - mobDef) * variance * critMult);
+    const rawDmg = Math.max(
+      8,
+      ((p.atk * skillMult + optFlatBonus * 0.28) * firstStrikeMult - mobDef) * variance * critMult,
+    );
     const dmg = Math.round(rawDmg);
 
     mob.hp = Math.max(0, mob.hp - dmg);
     mob.hurtAt = now;
     mob.targetPlayerId = mob.templateId === 0 ? null : p.id;
+    if (mob.levelBoss > 0 && zone.map.isBossArena && VOID_BOSS_BY_MAP_ID.has(zone.mapId)) {
+      handleVoidBossHit(zone, mob, p.id, p.name, dmg);
+    }
 
-    emitFx(zone, {
-      kind: isCrit ? 'crit' : 'damage',
-      x: mob.x + (Math.random() - 0.5) * 16,
-      y: mob.y - 34,
-      text: isCrit ? `${dmg}!` : `-${dmg}`,
-    });
+    // Apply authentic skill CC / DoT effects matching skill descriptions
+    const stunExtra = p.stunBonusMs ?? 0;
+    if (skillTemplateId === 4 || hasBurnAura || ((skillTemplateId === 61 || skillTemplateId === 62) && Math.random() < 0.35)) {
+      mob.burnUntil = now + (skillTemplateId === 4 ? 7000 : 4500);
+      mob.burnDmg = Math.max(12, Math.round(p.atk * (skillTemplateId === 4 ? 0.35 : 0.22)));
+      mob.burnOwnerId = p.id;
+    }
+    if (skillTemplateId === 24 || ((skillTemplateId === 63 || skillTemplateId === 64) && Math.random() < 0.35)) {
+      const dur = (skillTemplateId === 24 ? 3600 + pt * 450 : 2500) + stunExtra;
+      mob.frozenUntil = now + dur;
+      emitFx(zone, { kind: 'miss', x: mob.x, y: mob.y - 48, text: 'Đóng băng!' });
+    }
+    if (skillTemplateId === 40 || ((skillTemplateId === 65 || skillTemplateId === 66) && Math.random() < 0.35)) {
+      const dur = (skillTemplateId === 40 ? 4200 + pt * 500 : 2300) + stunExtra;
+      mob.stunnedUntil = now + dur;
+      emitFx(zone, { kind: 'miss', x: mob.x, y: mob.y - 48, text: 'Choáng!' });
+    }
+
+    if (comboHits > 1) {
+      let rem = dmg;
+      for (let h = 0; h < comboHits; h++) {
+        const part = h === comboHits - 1 ? rem : Math.max(1, Math.round(dmg / comboHits));
+        rem = Math.max(0, rem - part);
+        emitFx(zone, {
+          kind: isCrit && h === 0 ? 'crit' : 'damage',
+          x: mob.x + (h - (comboHits - 1) / 2) * 14,
+          y: mob.y - 32 - h * 11,
+          text: isCrit && h === 0 ? `${part}!` : `-${part}`,
+        });
+      }
+    } else {
+      emitFx(zone, {
+        kind: isCrit ? 'crit' : 'damage',
+        x: mob.x + (Math.random() - 0.5) * 14,
+        y: mob.y - 34,
+        text: isCrit ? `${dmg}!` : `-${dmg}`,
+      });
+    }
 
     if (mob.hp <= 0) {
-      mob.alive = false;
-      mob.targetPlayerId = null;
-      const spawn = zone.map.mobs.find((s) => s.spawnId === mob.spawnId);
-      const respawnMs = mob.levelBoss > 0
-        ? Math.max(15000, spawn?.refreshTime ?? 30000)
-        : spawn ? Math.max(4000, Math.min(18000, spawn.refreshTime)) : 6000;
-      zone.mobRespawnAt.set(mob.id, now + respawnMs);
-
-      p.mobsKilled += 1;
-      if ((p.pkPoints ?? 0) > 0) {
-        p.pkMobProgress = (p.pkMobProgress ?? 0) + 1;
-        if (p.pkMobProgress >= MOBS_PER_PK_DECAY) {
-          p.pkMobProgress = 0;
-          p.pkPoints = Math.max(0, (p.pkPoints ?? 0) - 1);
-          send(conn.ws, {
-            type: 'toast',
-            tone: 'success',
-            text: `Farm đủ ${MOBS_PER_PK_DECAY} quái: giảm 1 điểm hiếu chiến (còn ${p.pkPoints}/${MAX_PK_POINTS}).`,
-          });
-          broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
-        }
-      }
-      const bossMult = mob.levelBoss > 0 ? (mob.levelBoss === 2 ? 6 : 3.5) : 1;
-      const expGain = Math.round((45 + mob.level * 28 + Math.pow(mob.level, 1.25) * 6) * bossMult);
-      emitFx(zone, { kind: 'exp', x: mob.x, y: mob.y - 48, text: `+${expGain.toLocaleString('vi-VN')} EXP` });
-      gainExp(conn, zone, expGain);
-      advanceTaskOnMobKill(conn, mob.templateId, mob.level);
-
-      // Broadcast world announcement & cinematic boss defeat burst when a legendary raid boss falls
-      if (mob.levelBoss > 0 && (zone.map.isBossArena || mob.levelBoss >= 2 || mob.level >= 50)) {
-        const mobTpl = getMobTemplate(mob.templateId);
-        const isLv99 = mob.level >= 99 || mob.templateId === 218;
-        emitFx(zone, {
-          kind: 'boss_defeat',
-          x: mob.x,
-          y: mob.y,
-          classId: mob.levelBoss,
-          text: isLv99 ? 'red' : 'gold',
-        });
-        broadcastWorld({
-          type: 'chat',
-          msg: {
-            id: `boss_${now}_${Math.random().toString(36).slice(2, 6)}`,
-            channel: 'system',
-            senderId: 'system',
-            senderName: 'Thế giới',
-            text: `⚔️ ${p.name} đã hạ gục ${mob.levelBoss >= 2 ? 'Đại Boss' : 'Boss'} ${mobTpl?.name ?? 'Huyền thoại'} (Lv.${mob.level}) tại ${zone.map.name}!`,
-            timestamp: now,
-          },
-        });
-
-        // Grant boss-slayer aura & hair transformation:
-        // Lv.50..92 boss -> 'gold' (golden aura + golden hair)
-        // Lv.100 boss (templateId 218) -> 'red' (intense crimson aura + red hair, never downgraded)
-        const earnedAura: 'gold' | 'red' | null =
-          mob.level >= 99 || mob.templateId === 218
-            ? 'red'
-            : mob.level >= 50
-              ? 'gold'
-              : null;
-        if (earnedAura) {
-          const ONE_YEAR_MS = 365 * 24 * 3600 * 1000;
-          const recipients = zone.map.isBossArena
-            ? [...zone.players.values()].filter((c) => c.player.hp > 0)
-            : [conn];
-          for (const rc of recipients) {
-            const tp = rc.player;
-            if (tp.bossAura === 'red' && earnedAura === 'gold') continue;
-            // Replace previous boss_aura effect cleanly
-            tp.activeEffects = getActiveEffects(tp).filter((e) => e.kind !== 'boss_aura');
-            tp.bossAura = earnedAura;
-            upsertActiveEffect(tp, {
-              id: earnedAura === 'red' ? 'boss_aura_red' : 'boss_aura_gold',
-              kind: 'boss_aura',
-              name: earnedAura === 'red' ? 'Huyết Quang Boss 100' : 'Hoàng Kim Boss 50+',
-              iconId: 0,
-              hpPerTick: 0,
-              mpPerTick: 0,
-              startedAt: now,
-              expiresAt: now + ONE_YEAR_MS,
-              durationMs: ONE_YEAR_MS,
-            });
-            emitFx(zone, {
-              kind: 'levelup',
-              x: tp.x,
-              y: tp.y - 38,
-              text: earnedAura === 'red' ? 'Tóc Đỏ · Huyết Quang!' : 'Tóc Vàng · Kim Quang!',
-            });
-            send(rc.ws, {
-              type: 'toast',
-              tone: 'success',
-              text:
-                earnedAura === 'red'
-                  ? `Hạ gục Boss Lv.${mob.level}! Hào quang đỏ rực rỡ tỏa ra và tóc bạn đã hóa Đỏ!`
-                  : `Hạ gục Boss Lv.${mob.level}! Hào quang vàng tỏa ra và tóc bạn đã hóa Vàng!`,
-            });
-            send(rc.ws, { type: 'player:self', player: tp });
-            broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(tp) });
-          }
-        }
-      }
-
-      // Server-authoritative item drops!
-      spawnDropsForMob(zone, mob, p.id);
+      handleMobKilled(conn, zone, mob, now, skillTemplateId === 4 || Boolean(mob.burnUntil && mob.burnUntil > now));
     }
 
     broadcastZone(zone, { type: 'mob:update', mob });
@@ -2678,10 +3562,32 @@ function handleAttack(conn: ClientConn, zone: ZoneState, skillTemplateId: number
       emitFx(zone, { kind: 'miss', x: tp.x, y: tp.y - 36, text: 'Né!' });
       continue;
     }
-    const isCrit = Math.random() * 100 < p.crit;
-    const variance = 0.88 + Math.random() * 0.24;
+
+    // Check target decoy / shield buffs in PvP too
+    const tpEffects = getActiveEffects(tp);
+    const tpDecoy = tpEffects.find((e) => e.kind === 'buff' && e.buffKey === 'decoy' && (e.absorbCharges ?? 0) > 0 && e.expiresAt > now);
+    if (tpDecoy) {
+      tpDecoy.absorbCharges = (tpDecoy.absorbCharges ?? 1) - 1;
+      if (tpDecoy.absorbCharges <= 0) {
+        tp.activeEffects = tpEffects.filter((e) => e !== tpDecoy);
+      }
+      emitFx(zone, { kind: 'miss', x: tp.x, y: tp.y - 38, text: 'Thế thân!' });
+      send(targetConn.ws, { type: 'player:self', player: tp });
+      broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(tp) });
+      continue;
+    }
+
+    const shieldRedPct = tpEffects
+      .filter((e) => e.kind === 'buff' && e.expiresAt > now && (e.dmgReductionPct ?? 0) > 0)
+      .reduce((acc, e) => Math.max(acc, e.dmgReductionPct ?? 0), 0);
+
+    const isCrit = forceCritFromStealth || Math.random() * 100 < p.crit;
+    const variance = 0.9 + Math.random() * 0.2;
     const critMult = isCrit ? 1.6 + (p.critDmgBonus ?? 0) / 100 : 1;
-    const rawPvpDmg = Math.max(8, (p.atk * skillMult - tp.def * 0.55) * 0.65 * variance * critMult);
+    const rawPvpDmg = Math.max(
+      8,
+      ((p.atk * skillMult + optFlatBonus * 0.2) * firstStrikeMult - tp.def * 0.55) * 0.65 * variance * critMult * (1 - shieldRedPct / 100),
+    );
     const dmg = Math.round(rawPvpDmg);
     tp.hp = Math.max(0, tp.hp - dmg);
 
@@ -2749,6 +3655,142 @@ function handleAttack(conn: ClientConn, zone: ZoneState, skillTemplateId: number
   }
 
   send(conn.ws, { type: 'player:self', player: p });
+}
+
+function handleMobKilled(
+  conn: ClientConn | undefined,
+  zone: ZoneState,
+  mob: MobRuntimeState,
+  now: number,
+  dropKakyuuFood = false,
+): void {
+  mob.alive = false;
+  mob.targetPlayerId = null;
+  mob.frozenUntil = 0;
+  mob.stunnedUntil = 0;
+  mob.burnUntil = 0;
+  mob.burnDmg = 0;
+  mob.burnOwnerId = null;
+
+  const isVoidBoss = Boolean(mob.levelBoss > 0 && zone.map.isBossArena && VOID_BOSS_BY_MAP_ID.has(zone.mapId));
+  if (!isVoidBoss) {
+    const spawn = zone.map.mobs.find((s) => s.spawnId === mob.spawnId);
+    const respawnMs = mob.levelBoss > 0
+      ? Math.max(15000, spawn?.refreshTime ?? 30000)
+      : spawn ? Math.max(4000, Math.min(18000, spawn.refreshTime)) : 6000;
+    zone.mobRespawnAt.set(mob.id, now + respawnMs);
+  } else {
+    zone.mobRespawnAt.delete(mob.id);
+    handleVoidBossDefeated(zone, mob, conn, now);
+  }
+
+  if (!conn) return;
+  const p = conn.player;
+  p.mobsKilled += 1;
+  const isCaveTheme =
+    zone.map.zoneTheme === 'cave' || zone.map.zoneTheme === 'ice_cave' || zone.map.zoneTheme === 'snow';
+  void trackDailyProgress(p.id, { kills: 1, caveKills: isCaveTheme ? 1 : 0 });
+  if ((p.pkPoints ?? 0) > 0) {
+    p.pkMobProgress = (p.pkMobProgress ?? 0) + 1;
+    if (p.pkMobProgress >= MOBS_PER_PK_DECAY) {
+      p.pkMobProgress = 0;
+      p.pkPoints = Math.max(0, (p.pkPoints ?? 0) - 1);
+      send(conn.ws, {
+        type: 'toast',
+        tone: 'success',
+        text: `Farm đủ ${MOBS_PER_PK_DECAY} quái: giảm 1 điểm hiếu chiến (còn ${p.pkPoints}/${MAX_PK_POINTS}).`,
+      });
+      broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+    }
+  }
+  const bossMult = mob.levelBoss > 0 ? (mob.levelBoss === 2 ? 6 : 3.5) : 1;
+  const expGain = Math.round((45 + mob.level * 28 + Math.pow(mob.level, 1.25) * 6) * bossMult);
+  emitFx(zone, { kind: 'exp', x: mob.x, y: mob.y - 48, text: `+${expGain.toLocaleString('vi-VN')} EXP` });
+  gainExp(conn, zone, expGain);
+  advanceTaskOnMobKill(conn, mob.templateId, mob.level);
+  advanceHiddenMotoQuest(conn, mob.templateId, mob.level);
+
+  if (isVoidBoss) {
+    return;
+  }
+
+  if (dropKakyuuFood) {
+    const foodId = mob.level >= 25 ? 25 : mob.level >= 12 ? 24 : 23;
+    addDrop(zone, foodId, 1, mob.x + 12, mob.y, p.id, now);
+  }
+
+  // Broadcast world announcement & cinematic boss defeat burst when a legendary raid boss falls
+  if (mob.levelBoss > 0 && (zone.map.isBossArena || mob.levelBoss >= 2 || mob.level >= 50)) {
+    const mobTpl = getMobTemplate(mob.templateId);
+    const isLv99 = mob.level >= 99 || mob.templateId === 218;
+    emitFx(zone, {
+      kind: 'boss_defeat',
+      x: mob.x,
+      y: mob.y,
+      classId: mob.levelBoss,
+      text: isLv99 ? 'red' : 'gold',
+    });
+    broadcastWorld({
+      type: 'chat',
+      msg: {
+        id: `boss_${now}_${Math.random().toString(36).slice(2, 6)}`,
+        channel: 'system',
+        senderId: 'system',
+        senderName: 'Thế giới',
+        text: `⚔️ ${p.name} đã hạ gục ${mob.levelBoss >= 2 ? 'Đại Boss' : 'Boss'} ${mobTpl?.name ?? 'Huyền thoại'} (Lv.${mob.level}) tại ${zone.map.name}!`,
+        timestamp: now,
+      },
+    });
+
+    const earnedAura: 'gold' | 'red' | null =
+      mob.level >= 99 || mob.templateId === 218
+        ? 'red'
+        : mob.level >= 50
+          ? 'gold'
+          : null;
+    if (earnedAura) {
+      const ONE_YEAR_MS = 365 * 24 * 3600 * 1000;
+      const recipients = zone.map.isBossArena
+        ? [...zone.players.values()].filter((c) => c.player.hp > 0)
+        : [conn];
+      for (const rc of recipients) {
+        const tp = rc.player;
+        if (tp.bossAura === 'red' && earnedAura === 'gold') continue;
+        tp.activeEffects = getActiveEffects(tp).filter((e) => e.kind !== 'boss_aura');
+        tp.bossAura = earnedAura;
+        upsertActiveEffect(tp, {
+          id: earnedAura === 'red' ? 'boss_aura_red' : 'boss_aura_gold',
+          kind: 'boss_aura',
+          name: earnedAura === 'red' ? 'Huyết Quang Boss 100' : 'Hoàng Kim Boss 50+',
+          iconId: 0,
+          hpPerTick: 0,
+          mpPerTick: 0,
+          startedAt: now,
+          expiresAt: now + ONE_YEAR_MS,
+          durationMs: ONE_YEAR_MS,
+        });
+        emitFx(zone, {
+          kind: 'levelup',
+          x: tp.x,
+          y: tp.y - 38,
+          text: earnedAura === 'red' ? 'Tóc Đỏ · Huyết Quang!' : 'Tóc Vàng · Kim Quang!',
+        });
+        send(rc.ws, {
+          type: 'toast',
+          tone: 'success',
+          text:
+            earnedAura === 'red'
+              ? `Hạ gục Boss Lv.${mob.level}! Hào quang đỏ rực rỡ tỏa ra và tóc bạn đã hóa Đỏ!`
+              : `Hạ gục Boss Lv.${mob.level}! Hào quang vàng tỏa ra và tóc bạn đã hóa Vàng!`,
+        });
+        send(rc.ws, { type: 'player:self', player: tp });
+        broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(tp) });
+      }
+    }
+  }
+
+  // Server-authoritative item drops!
+  spawnDropsForMob(zone, mob, p.id);
 }
 
 function spawnDropsForMob(zone: ZoneState, mob: MobRuntimeState, ownerId: string): void {
@@ -2935,6 +3977,7 @@ function collectDrop(conn: ClientConn, zone: ZoneState, dropId: string, isAutoWa
   if (drop.templateId === 12) {
     p.yen += drop.quantity;
     emitFx(zone, { kind: 'yen', x: drop.x, y: drop.y - 16, text: `+${drop.quantity} Yên` });
+    void trackDailyProgress(p.id, { yenEarned: drop.quantity });
   } else {
     const added = addItemToBag(p, drop.templateId, drop.quantity, {
       rarity: drop.rarity ?? 0,
@@ -2968,41 +4011,77 @@ function collectDrop(conn: ClientConn, zone: ZoneState, dropId: string, isAutoWa
 function buildNpcDialog(npcId: number, p: PrivatePlayerData): NpcDialogPayload {
   const dialog = buildNpcDialogBase(npcId, p);
   const quest = getActiveQuestDef(p.task.taskId);
-  if (!isQuestNpcMatch(quest, npcId)) {
-    return dialog;
+  const hm = getHiddenMotoState(p.task.completedIds);
+
+  if (isQuestNpcMatch(quest, npcId)) {
+    const qTag = quest.repeatable ? 'Tuần tra' : `#${quest.id + 1}`;
+    const assistText = quest.npcAssist ? ` · Quà thêm: ${quest.npcAssist.label}` : '';
+    const rewardSummary = `${quest.rewardYen.toLocaleString('vi-VN')} Yên · ${quest.rewardExp.toLocaleString('vi-VN')} EXP${assistText}`;
+
+    if (p.task.step === 0) {
+      dialog.options = [
+        {
+          id: 'quest_accept',
+          label: `📜 Nhận NV ${qTag}: ${quest.name} (${rewardSummary})`,
+          action: 'quest_accept',
+        },
+        ...dialog.options,
+      ];
+      const intro = quest.storyText
+        ? `📜 [Nhiệm vụ mới ${qTag}] ${quest.name}\n${quest.storyText}\nMục tiêu: ${quest.targetLabel} (${quest.requiredCount}).`
+        : `📜 [Nhiệm vụ mới ${qTag}] ${quest.name}\nMục tiêu: ${quest.targetLabel} (${quest.requiredCount}) · Địa điểm: ${quest.locationHint}.`;
+      dialog.greeting = `${intro}\n\n(${dialog.greeting})`;
+    } else if (p.task.step === 2 || isQuestObjectiveMet(p, quest)) {
+      dialog.options = [
+        {
+          id: 'quest_complete',
+          label: `🎁 Trả NV ${qTag}: ${quest.name} (Nhận ${rewardSummary})`,
+          action: 'quest_complete',
+        },
+        ...dialog.options,
+      ];
+      dialog.greeting = `✅ Xuất sắc! Con đã hoàn thành mục tiêu nhiệm vụ "${quest.name}". Hãy nhận phần thưởng từ ta!\n\n(${dialog.greeting})`;
+    } else {
+      const progress = Math.min(p.task.count, quest.requiredCount);
+      dialog.greeting = `📌 Nhiệm vụ đang làm (${qTag}): ${quest.name} — ${quest.targetLabel} (${progress}/${quest.requiredCount}). Khi xong hãy quay lại gặp ta nhận quà!\n\n(${dialog.greeting})`;
+    }
   }
 
-  const qTag = quest.repeatable ? 'Tuần tra' : `#${quest.id + 1}`;
-  const assistText = quest.npcAssist ? ` · Quà thêm: ${quest.npcAssist.label}` : '';
-  const rewardSummary = `${quest.rewardYen.toLocaleString('vi-VN')} Yên · ${quest.rewardExp.toLocaleString('vi-VN')} EXP${assistText}`;
-
-  if (p.task.step === 0) {
-    dialog.options = [
-      {
-        id: 'quest_accept',
-        label: `📜 Nhận NV ${qTag}: ${quest.name} (${rewardSummary})`,
-        action: 'quest_accept',
-      },
-      ...dialog.options,
-    ];
-    const intro = quest.storyText
-      ? `📜 [Nhiệm vụ mới ${qTag}] ${quest.name}\n${quest.storyText}\nMục tiêu: ${quest.targetLabel} (${quest.requiredCount}).`
-      : `📜 [Nhiệm vụ mới ${qTag}] ${quest.name}\nMục tiêu: ${quest.targetLabel} (${quest.requiredCount}) · Địa điểm: ${quest.locationHint}.`;
-    dialog.greeting = `${intro}\n\n(${dialog.greeting})`;
-  } else if (p.task.step === 2 || isQuestObjectiveMet(p, quest)) {
-    dialog.options = [
-      {
-        id: 'quest_complete',
-        label: `🎁 Trả NV ${qTag}: ${quest.name} (Nhận ${rewardSummary})`,
-        action: 'quest_complete',
-      },
-      ...dialog.options,
-    ];
-    dialog.greeting = `✅ Xuất sắc! Con đã hoàn thành mục tiêu nhiệm vụ "${quest.name}". Hãy nhận phần thưởng từ ta!\n\n(${dialog.greeting})`;
-  } else {
-    const progress = Math.min(p.task.count, quest.requiredCount);
-    dialog.greeting = `📌 Nhiệm vụ đang làm (${qTag}): ${quest.name} — ${quest.targetLabel} (${progress}/${quest.requiredCount}). Khi xong hãy quay lại gặp ta nhận quà!\n\n(${dialog.greeting})`;
+  // Hidden Quest: Bí Mật Xe Moto (Umayaki -> Kenshinto)
+  if ((npcId === 7 || npcId === 8) && hm.stage === 'locked' && !hm.hasRumor) {
+    const closeIdx = dialog.options.findIndex((o) => o.action === 'close');
+    const clueOpt = {
+      id: 'hidden_clue',
+      label: '💬 Hỏi nhỏ về tin đồn "chiến mã không cần cỏ"',
+      action: 'hidden_clue' as const,
+    };
+    if (closeIdx >= 0) dialog.options.splice(closeIdx, 0, clueOpt);
+    else dialog.options.push(clueOpt);
+  } else if (npcId === 6) {
+    if (hm.stage === 'locked' && (hm.hasRumor || p.level >= HIDDEN_MOTO_UNLOCK_LEVEL)) {
+      const closeIdx = dialog.options.findIndex((o) => o.action === 'close');
+      const acceptOpt = {
+        id: 'hidden_accept',
+        label: '🔍 [Nhiệm vụ ẩn] Hỏi về "Bản vẽ Động Cơ Cổ"',
+        action: 'hidden_accept' as const,
+      };
+      if (closeIdx >= 0) dialog.options.splice(closeIdx, 0, acceptOpt);
+      else dialog.options.push(acceptOpt);
+    } else if (hm.stage === 'ready') {
+      dialog.options = [
+        {
+          id: 'hidden_complete',
+          label: '🏍️ [Nhiệm vụ ẩn] Lắp ráp & Nhận Xe Moto Hỏa Ảnh',
+          action: 'hidden_complete',
+        },
+        ...dialog.options,
+      ];
+      dialog.greeting = `🏍️ Tuyệt vời! Con đã mang đủ ${hm.target}/${hm.target} Lõi Động Cơ Cổ! Ta có thể rèn xong chiếc Xe Moto Hỏa Ảnh ngay bây giờ!\n\n(${dialog.greeting})`;
+    } else if (hm.stage === 'active') {
+      dialog.greeting = `⚙️ [Nhiệm vụ ẩn: ${HIDDEN_MOTO_QUEST.name}] Con đã thu thập ${hm.progress}/${hm.target} Lõi Động Cơ Cổ (hạ quái Lv.15+ để tìm thêm).\n\n(${dialog.greeting})`;
+    }
   }
+
   return dialog;
 }
 
@@ -3219,13 +4298,34 @@ function buildNpcDialogBase(npcId: number, p: PrivatePlayerData): NpcDialogPaylo
   };
 }
 
-function canMobStepTo(map: MapTemplate, nextX: number, y: number, dir: number, isFlying: boolean): boolean {
+const WATER_MOB_MASK =
+  TILE_FLAGS.T_WATERFLOW | TILE_FLAGS.T_UNDERWATER | TILE_FLAGS.T_WATERFALL | TILE_FLAGS.T_TOPFALL;
+
+function isTileInWater(map: MapTemplate, tx: number, y: number): boolean {
+  const ts = map.tileSize;
+  const bodyTy = Math.floor((y - 8) / ts);
+  const footTy = Math.floor((y + 4) / ts);
+  return (
+    (getTileType(map, tx, bodyTy) & WATER_MOB_MASK) !== 0 ||
+    (getTileType(map, tx, footTy) & WATER_MOB_MASK) !== 0
+  );
+}
+
+function canMobStepTo(
+  map: MapTemplate,
+  nextX: number,
+  y: number,
+  dir: number,
+  isFlying: boolean,
+  waterOnly = false,
+): boolean {
   const ts = map.tileSize;
   const maxX = map.tmw * ts - 20;
   if (nextX < 20 || nextX > maxX) return false;
   const probeX = nextX + dir * 10;
   const probeTx = Math.floor(probeX / ts);
-  if (probeTx < 0 || probeTx >= map.tmw) return false;
+  const centerTx = Math.floor(nextX / ts);
+  if (probeTx < 0 || probeTx >= map.tmw || centerTx < 0 || centerTx >= map.tmw) return false;
 
   const waistTy = Math.floor((y - 10) / ts);
   const chestTy = Math.floor((y - 22) / ts);
@@ -3234,6 +4334,12 @@ function canMobStepTo(map: MapTemplate, nextX: number, y: number, dir: number, i
     isWallBlockingMove(getTileType(map, probeTx, chestTy), dir)
   ) {
     return false;
+  }
+
+  if (waterOnly) {
+    if (!isTileInWater(map, centerTx, y) || !isTileInWater(map, probeTx, y)) {
+      return false;
+    }
   }
 
   if (!isFlying) {
@@ -3245,6 +4351,51 @@ function canMobStepTo(map: MapTemplate, nextX: number, y: number, dir: number, i
   }
   return true;
 }
+
+// Initialize Void Boss cycle state from PostgreSQL and run 15s schedule announcements/flushes
+void initVoidBossCycles().catch((err) => console.error('[events] initVoidBossCycles error:', err));
+setInterval(() => {
+  void (async () => {
+    try {
+      await flushAllDirtyBossCycles();
+      const events = await tickBossSchedule(Date.now());
+      for (const ev of events) {
+        if (ev.type === 'spawn') {
+          syncVoidBossInZone(ev.bossMapId);
+        } else if (ev.type === 'expired') {
+          evictPlayersFromBossArena(
+            ev.bossMapId,
+            `🔒 Thời gian sự kiện đã hết! ${ev.def.name} đã rút lui về Hư Không và khu Boss đã phong ấn lại.`,
+          );
+          syncVoidBossInZone(ev.bossMapId);
+        }
+        broadcastWorld({
+          type: 'boss:banner',
+          title: ev.title,
+          subtitle: ev.subtitle,
+          tone: ev.type,
+          bossMapId: ev.bossMapId,
+        });
+        broadcastWorld({
+          type: 'chat',
+          msg: {
+            id: `boss_ev_${Date.now()}_${ev.bossMapId}_${ev.type}`,
+            channel: 'system',
+            senderId: 'system',
+            senderName: 'Phong Ấn Quỷ',
+            text: ev.chatText,
+            timestamp: Date.now(),
+          },
+        });
+      }
+      if (events.length > 0) {
+        broadcastEventsStateAll();
+      }
+    } catch (err) {
+      console.error('[events] tickBossSchedule error:', err);
+    }
+  })();
+}, 15_000);
 
 // Start authoritative 10Hz game simulation loop
 let simTick = 0;
@@ -3320,6 +4471,9 @@ setInterval(() => {
     const changedMobs: MobRuntimeState[] = [];
     for (const mob of zone.mobs.values()) {
       if (!mob.alive) {
+        if (mob.levelBoss > 0 && zone.map.isBossArena && VOID_BOSS_BY_MAP_ID.has(zone.mapId)) {
+          continue;
+        }
         const respawnAt = zone.mobRespawnAt.get(mob.id) ?? 0;
         if (now >= respawnAt) {
           mob.alive = true;
@@ -3344,6 +4498,29 @@ setInterval(() => {
       const tpl = getMobTemplate(mob.templateId);
       if (!tpl || mob.templateId === 0) continue; // Scarecrow stands still
 
+      // Tick burn DoT every 1 second (simTick runs at 10Hz)
+      if (mob.burnUntil && mob.burnUntil > now && simTick % 10 === 0 && (mob.burnDmg ?? 0) > 0) {
+        const bDmg = Math.max(4, Math.round(mob.burnDmg!));
+        mob.hp = Math.max(0, mob.hp - bDmg);
+        mob.hurtAt = now;
+        const ownerConn = mob.burnOwnerId ? zone.players.get(mob.burnOwnerId) : undefined;
+        if (ownerConn && mob.levelBoss > 0 && zone.map.isBossArena && VOID_BOSS_BY_MAP_ID.has(zone.mapId)) {
+          handleVoidBossHit(zone, mob, ownerConn.player.id, ownerConn.player.name, bDmg);
+        }
+        emitFx(zone, { kind: 'damage', x: mob.x, y: mob.y - 32, text: `🔥 -${bDmg}` });
+        if (mob.hp <= 0) {
+          handleMobKilled(ownerConn, zone, mob, now, true);
+          changedMobs.push(mob);
+          continue;
+        }
+        changedMobs.push(mob);
+      }
+
+      // Skip movement & attacks while frozen or stunned
+      if ((mob.frozenUntil && mob.frozenUntil > now) || (mob.stunnedUntil && mob.stunnedUntil > now)) {
+        continue;
+      }
+
       // Check aggro target (bosses sense intruders from farther away)
       const leashRange = mob.levelBoss > 0 ? 440 : 260;
       const aggroRange = mob.levelBoss > 0 ? 220 : 110;
@@ -3360,6 +4537,10 @@ setInterval(() => {
       if (!target && tpl.isAttack) {
         for (const c of zone.players.values()) {
           if (c.player.hp <= 0) continue;
+          const isStealthed = getActiveEffects(c.player).some(
+            (e) => e.kind === 'buff' && e.buffKey === 'stealth' && e.expiresAt > now,
+          );
+          if (isStealthed) continue;
           if (Math.hypot(c.player.x - mob.x, c.player.y - mob.y) < aggroRange) {
             target = c;
             mob.targetPlayerId = c.player.id;
@@ -3378,27 +4559,81 @@ setInterval(() => {
         const atkCd = mob.levelBoss >= 2 ? 1250 : mob.levelBoss === 1 ? 1400 : 1500;
         if (dist > hitDist) {
           const nextX = mob.x + mob.dir * Math.min(dist - (hitDist - 4), tpl.speed * (mob.levelBoss > 0 ? 4.4 : 3.8));
-          if (canMobStepTo(zone.map, nextX, mob.y, mob.dir, Boolean(tpl.flying))) {
+          if (canMobStepTo(zone.map, nextX, mob.y, mob.dir, Boolean(tpl.flying), mob.templateId === 16)) {
             mob.x = nextX;
             changedMobs.push(mob);
           }
         } else if (now - mob.attackAt >= atkCd) {
           mob.attackAt = now;
           const tp = target.player;
-          // Evasion (Né đòn) check from authentic gear options
-          const dodgeChance = Math.min(40, Math.max(0, (tp.evasion ?? 0) * 0.22 - mob.level * 0.15));
-          if (dodgeChance > 0 && Math.random() * 100 < dodgeChance) {
+          // Evasion (Né đòn) check from authentic gear options + buffs
+          const dodgeChance = Math.min(45, Math.max(0, (tp.evasion ?? 0) * 0.22 - mob.level * 0.15));
+          const isDodged = dodgeChance > 0 && Math.random() * 100 < dodgeChance;
+          const tpEffects = getActiveEffects(tp);
+          const decoy = !isDodged
+            ? tpEffects.find(
+                (e) => e.kind === 'buff' && e.buffKey === 'decoy' && (e.absorbCharges ?? 0) > 0 && e.expiresAt > now,
+              )
+            : undefined;
+          emitFx(zone, {
+            kind: 'mob_attack',
+            x: mob.x,
+            y: mob.y,
+            targetX: tp.x,
+            targetY: tp.y,
+            dir: mob.dir,
+            playerId: mob.id,
+            skillId: mob.templateId,
+            classId: mob.levelBoss,
+            text: isDodged ? 'miss' : decoy ? 'decoy' : 'hit',
+          });
+          if (isDodged) {
             emitFx(zone, { kind: 'miss', x: tp.x, y: tp.y - 36, text: 'Né!' });
           } else {
+            if (decoy) {
+              decoy.absorbCharges = (decoy.absorbCharges ?? 1) - 1;
+              if (decoy.absorbCharges <= 0) {
+                tp.activeEffects = tpEffects.filter((e) => e !== decoy);
+              }
+              emitFx(zone, { kind: 'miss', x: tp.x, y: tp.y - 36, text: 'Thế thân!' });
+              send(target.ws, { type: 'player:self', player: tp });
+              broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(tp) });
+              continue;
+            }
+
             const bossAtkBonus = mob.levelBoss >= 2 ? 42 : mob.levelBoss === 1 ? 26 : 6;
             const elemResist = ((tp.resistFire ?? 0) + (tp.resistIce ?? 0) + (tp.resistWind ?? 0)) / 3;
             const totalResist = (tp.resistAll ?? 0) + elemResist * 0.4;
-            const mobDmg = Math.max(
+            let mobDmg = Math.max(
               4,
               Math.round(mob.level * 5.2 + bossAtkBonus - tp.def * 0.48 - totalResist * 0.35),
             );
+
+            // Damage shields (Sogekihei mana_guard, Totaaigo ice_shield, Bousouhayate resist_aura)
+            const guardRed = tpEffects
+              .filter((e) => e.kind === 'buff' && e.expiresAt > now && (e.dmgReductionPct ?? 0) > 0)
+              .reduce((acc, e) => Math.max(acc, e.dmgReductionPct ?? 0), 0);
+            if (guardRed > 0) {
+              const hasManaGuard = tpEffects.some((e) => e.kind === 'buff' && e.buffKey === 'mana_guard' && e.expiresAt > now);
+              if (hasManaGuard && tp.mp > 0) {
+                const mpCost = Math.min(tp.mp, Math.max(1, Math.round(mobDmg * 0.25)));
+                tp.mp -= mpCost;
+              }
+              mobDmg = Math.max(1, Math.round(mobDmg * (1 - guardRed / 100)));
+            }
+
             tp.hp = Math.max(0, tp.hp - mobDmg);
             emitFx(zone, { kind: 'damage', x: tp.x, y: tp.y - 36, text: `-${mobDmg}` });
+
+            // Ice shield (#58) or Kunai 60x passive (#57 Kitsukemaguma) counter-freeze
+            const hasIceShield = tpEffects.some((e) => e.kind === 'buff' && e.buffKey === 'ice_shield' && e.expiresAt > now);
+            const passiveFreezeHit = (tp.counterFreezePct ?? 0) > 0 && Math.random() * 100 < (tp.counterFreezePct ?? 0);
+            if ((hasIceShield && Math.random() < 0.45) || passiveFreezeHit) {
+              mob.frozenUntil = now + (passiveFreezeHit ? (tp.counterFreezeMs || 2000) : 1800);
+              emitFx(zone, { kind: 'miss', x: mob.x, y: mob.y - 42, text: 'Đóng băng!' });
+              changedMobs.push(mob);
+            }
+
             // Reflect melee damage (Phản đòn cận chiến)
             if ((tp.reflect ?? 0) > 0 && mob.alive) {
               const refDmg = Math.max(1, Math.round(tp.reflect!));
@@ -3419,7 +4654,7 @@ setInterval(() => {
         const moveStep = tpl.speed * 1.4;
         const nextX = mob.x + mob.dir * moveStep;
         const range = Math.max(40, tpl.rangeMove * 1.4);
-        if (!canMobStepTo(zone.map, nextX, mob.y, mob.dir, Boolean(tpl.flying))) {
+        if (!canMobStepTo(zone.map, nextX, mob.y, mob.dir, Boolean(tpl.flying), mob.templateId === 16)) {
           mob.dir = mob.dir === 1 ? -1 : 1;
         } else {
           mob.x = Math.round(nextX * 10) / 10;
