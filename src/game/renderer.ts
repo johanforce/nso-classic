@@ -5,8 +5,10 @@ import {
   type ItemDropState,
   type MapTemplate,
   type MobRuntimeState,
+  type PlayerTaskState,
   type PublicPlayerState,
 } from '../../shared/types.ts';
+import { getActiveQuestDef, isQuestNpcMatch } from '../../shared/tasks.ts';
 import { getRarityMeta, isEquippableItemType } from '../../shared/rarity.ts';
 import {
   getBgLayer,
@@ -79,6 +81,7 @@ export interface RenderContextState {
   collectingDrops?: CollectingDropFx[];
   selectedMobId: string | null;
   selectedNpcId: number | null;
+  playerTask?: PlayerTaskState;
   fxList: ActiveFx[];
   bubbles: Map<string, SpeechBubble>;
   camX: number;
@@ -156,6 +159,26 @@ const SKY_BY_BG: Record<number, [string, string]> = {
   7: ['#537895', '#b8d3e8'], // Vùng Tuyết Sơn / Ookaza
 };
 
+let cavePatternCtx: CanvasRenderingContext2D | null = null;
+const cavePatternCache = new Map<string, CanvasPattern | null>();
+
+function getCachedCavePattern(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement,
+  key: string,
+): CanvasPattern | null {
+  if (cavePatternCtx !== ctx) {
+    cavePatternCtx = ctx;
+    cavePatternCache.clear();
+  }
+  if (cavePatternCache.has(key)) {
+    return cavePatternCache.get(key) ?? null;
+  }
+  const pat = ctx.createPattern(img, 'repeat');
+  cavePatternCache.set(key, pat);
+  return pat;
+}
+
 // Authentic layered parallax drawing based on unity/GameCanvas.cs paintBGGameScr
 function drawParallaxBackground(
   ctx: CanvasRenderingContext2D,
@@ -190,7 +213,7 @@ function drawParallaxBackground(
     for (const spec of caveSpecs) {
       const img = getBgLayer(6, spec.layer);
       if (!img) continue;
-      const pattern = ctx.createPattern(img, 'repeat');
+      const pattern = getCachedCavePattern(ctx, img, `${bgID}_${spec.layer}`);
       if (!pattern) continue;
       const patScale = Math.max(0.5, bgScale * 1.35);
       const tileW = Math.max(48, img.naturalWidth * patScale);
@@ -530,16 +553,22 @@ export function renderGameWorld(
     const cf = Math.floor((time + npcSpawn.id * 290) / 550) % 2;
     drawPartAssembly(ctx, nx, ny, 1, cf, tpl.headId, tpl.bodyId, tpl.legId);
 
-    // Quest / School indicator
-    if (npcSpawn.id === 12 || npcSpawn.id === 9 || npcSpawn.id === 10 || npcSpawn.id === 11) {
-      const qBob = Math.sin(time * 0.007) * 2.5;
-      ctx.font = 'bold 12px "Be Vietnam Pro", sans-serif';
-      ctx.textAlign = 'center';
-      ctx.fillStyle = '#facc15';
-      ctx.strokeStyle = '#1a110b';
-      ctx.lineWidth = 3;
-      ctx.strokeText('!', nx, ny - 54 + qBob);
-      ctx.fillText('!', nx, ny - 54 + qBob);
+    // Active quest indicator: ! (chưa nhận), ? xanh (xong mục tiêu, chờ trả), ? bạc (đang làm)
+    if (state.playerTask) {
+      const activeQuest = getActiveQuestDef(state.playerTask.taskId);
+      if (isQuestNpcMatch(activeQuest, npcSpawn.id)) {
+        const qBob = Math.sin(time * 0.007) * 2.5;
+        const step = state.playerTask.step;
+        const mark = step === 0 ? '!' : '?';
+        const color = step === 0 ? '#facc15' : step === 2 ? '#4ade80' : '#cbd5e1';
+        ctx.font = 'bold 13px "Be Vietnam Pro", sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillStyle = color;
+        ctx.strokeStyle = '#1a110b';
+        ctx.lineWidth = 3;
+        ctx.strokeText(mark, nx, ny - 55 + qBob);
+        ctx.fillText(mark, nx, ny - 55 + qBob);
+      }
     }
 
     drawTag(ctx, nx, ny - 46, tpl.name, '#fde68a', 'rgba(20, 13, 9, 0.76)', 7.5);
@@ -1287,6 +1316,10 @@ function getTintedHeadImage(
       }
     }
     c.putImageData(id, 0, 0);
+    if (tintedHeadCache.size >= 64) {
+      const firstKey = tintedHeadCache.keys().next().value;
+      if (firstKey !== undefined) tintedHeadCache.delete(firstKey);
+    }
     tintedHeadCache.set(key, canvas);
     return canvas;
   } catch {
@@ -1324,6 +1357,10 @@ function getCutoutMaskImage(img: HTMLImageElement, iconId: number): HTMLImageEle
       }
     }
     c.putImageData(id, 0, 0);
+    if (maskOverlayCache.size >= 64) {
+      const firstKey = maskOverlayCache.keys().next().value;
+      if (firstKey !== undefined) maskOverlayCache.delete(firstKey);
+    }
     maskOverlayCache.set(iconId, canvas);
     return canvas;
   } catch {
@@ -1592,11 +1629,35 @@ function drawAuthenticPlayer(
   const isDead = pl.hp <= 0 || pl.state === 'dead';
   const color = getClassColor(pl.classId);
 
-  // Ground shadow
-  ctx.fillStyle = 'rgba(0,0,0,0.3)';
-  ctx.beginPath();
-  ctx.ellipse(x, y, 12, 3.5, 0, 0, Math.PI * 2);
-  ctx.fill();
+  // Ground shadow (pulsing red shadow under feet when Đồ sát PK mode is active)
+  if (pl.pkMode && !isDead) {
+    const pkPulse = 0.5 + 0.22 * Math.sin(time * 0.008);
+    const outerRx = 18 + 3 * Math.sin(time * 0.008);
+    const outerRy = 6 + 1.2 * Math.sin(time * 0.008);
+
+    const grad = ctx.createRadialGradient(x, y, 2, x, y, outerRx);
+    grad.addColorStop(0, `rgba(220, 38, 38, ${Math.min(0.88, pkPulse + 0.18)})`);
+    grad.addColorStop(0.65, `rgba(185, 28, 28, ${pkPulse * 0.72})`);
+    grad.addColorStop(1, 'rgba(127, 29, 29, 0)');
+    ctx.save();
+    ctx.fillStyle = grad;
+    ctx.beginPath();
+    ctx.ellipse(x, y, outerRx, outerRy, 0, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Crisp crimson ring under feet for instant readability
+    ctx.strokeStyle = `rgba(252, 165, 165, ${0.45 + 0.35 * Math.sin(time * 0.008)})`;
+    ctx.lineWidth = 1.2;
+    ctx.beginPath();
+    ctx.ellipse(x, y, 13.5, 4.2, 0, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.restore();
+  } else {
+    ctx.fillStyle = 'rgba(0,0,0,0.3)';
+    ctx.beginPath();
+    ctx.ellipse(x, y, 12, 3.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
 
   // Buff aura
   if (pl.buffActiveUntil > time && !isDead) {
@@ -1704,27 +1765,32 @@ function drawAuthenticPlayer(
   }
 
   // Name tag & remote HP bar
-  const nameColor =
-    activeBossAura === 'red'
+  const pkPoints = pl.pkPoints ?? 0;
+  const isHostileLook = Boolean(pl.pkMode || pkPoints > 0);
+  const nameColor = isHostileLook
+    ? '#fca5a5'
+    : activeBossAura === 'red'
       ? '#fca5a5'
       : activeBossAura === 'gold'
         ? '#fde047'
         : isSelf
           ? '#fef08a'
           : '#e0f2fe';
-  const nameBg =
-    activeBossAura === 'red'
+  const nameBg = pl.pkMode
+    ? 'rgba(127, 29, 29, 0.9)'
+    : activeBossAura === 'red'
       ? 'rgba(72, 10, 14, 0.85)'
       : activeBossAura === 'gold'
         ? 'rgba(56, 38, 6, 0.85)'
         : 'rgba(18, 12, 8, 0.76)';
   const wpnBadge = pl.weaponUpgrade > 0 ? ` +${pl.weaponUpgrade}` : '';
-  drawTag(ctx, x, y - 50, `${pl.name} [${pl.level}]${wpnBadge}`, nameColor, nameBg, 7.5);
+  const pkTag = pkPoints > 0 ? ` [HC ${pkPoints}]` : '';
+  drawTag(ctx, x, y - 50, `${pl.name} [${pl.level}]${wpnBadge}${pkTag}`, nameColor, nameBg, 7.5);
   if (!isSelf) {
     const pct = Math.max(0, Math.min(1, pl.hp / Math.max(1, pl.maxHp)));
     ctx.fillStyle = 'rgba(0,0,0,0.65)';
     ctx.fillRect(x - 13, y - 46, 26, 3);
-    ctx.fillStyle = '#22c55e';
+    ctx.fillStyle = pl.pkMode ? '#ef4444' : '#22c55e';
     ctx.fillRect(x - 13, y - 46, 26 * pct, 3);
   }
 }

@@ -12,27 +12,31 @@ import {
   ScrollText,
   Send,
   Shield,
+  Skull,
   Swords,
   Trophy,
   User,
+  Users,
   X,
 } from 'lucide-react';
-import type {
-  ChatMessage,
-  GameCatalog,
-  MapTemplate,
-  MobRuntimeState,
-  PrivatePlayerData,
-  PublicPlayerState,
+import {
+  getSkillCooldownMs,
+  getSkillManaCost,
+  type ChatMessage,
+  type GameCatalog,
+  type MapTemplate,
+  type MobRuntimeState,
+  type PrivatePlayerData,
+  type PublicPlayerState,
 } from '../../shared/types.ts';
-import { getActiveQuestDef } from '../../shared/tasks.ts';
+import { getActiveQuestDef, getQuestNpcMapName, getQuestNpcName } from '../../shared/tasks.ts';
 import { getClassName, getHeadPortraitUrl, getIconUrl } from '../game/assets.ts';
 import { renderMiniMap } from '../game/renderer.ts';
 import MobileCombatPad from './MobileCombatPad.tsx';
 import MobileMenuDialog from './MobileMenuDialog.tsx';
 import MobaJoystick from './MobaJoystick.tsx';
 
-export type ActivePanel = null | 'inventory' | 'stats' | 'skills' | 'tasks' | 'worldmap' | 'notebook' | 'leaderboard' | 'npcguide' | 'npc' | 'shop' | 'secretshop' | 'upgrade';
+export type ActivePanel = null | 'inventory' | 'stats' | 'skills' | 'tasks' | 'worldmap' | 'notebook' | 'leaderboard' | 'npcguide' | 'npc' | 'shop' | 'secretshop' | 'upgrade' | 'social';
 
 interface HudProps {
   player: PrivatePlayerData;
@@ -44,6 +48,9 @@ interface HudProps {
   mobs: MobRuntimeState[];
   selectedMob: MobRuntimeState | null;
   chatMessages: ChatMessage[];
+  socialBadgeCount: number;
+  isSafeMap: boolean;
+  onTogglePkMode: () => void;
   onOpenPanel: (panel: ActivePanel) => void;
   onOpenAdmin: () => void;
   onLogout: () => void;
@@ -76,6 +83,9 @@ export default function Hud({
   mobs,
   selectedMob,
   chatMessages,
+  socialBadgeCount,
+  isSafeMap,
+  onTogglePkMode,
   onOpenPanel,
   onOpenAdmin,
   onLogout,
@@ -100,15 +110,43 @@ export default function Hud({
   const miniRef = useRef<HTMLCanvasElement | null>(null);
   const [chatText, setChatText] = useState('');
   const [chatChannel, setChatChannel] = useState<'map' | 'world'>('map');
-  const [showZones, setShowZones] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [mobileChatOpen, setMobileChatOpen] = useState(false);
   const [mobileChatFilter, setMobileChatFilter] = useState<'all' | 'map' | 'world'>('all');
   const [seenChatCount, setSeenChatCount] = useState(0);
   const mobileChatScrollRef = useRef<HTMLDivElement | null>(null);
   const [nowTs, setNowTs] = useState(() => Date.now());
+  const [cdNow, setCdNow] = useState(() => Date.now());
 
   const activeEffects = (player.activeEffects ?? []).filter((e) => e.expiresAt > nowTs);
+  const hasDesktopActiveCd =
+    !isMobile &&
+    player.hotbar.some((stid) => stid !== null && (cooldowns[stid] ?? 0) > cdNow);
+
+  useEffect(() => {
+    if (!hasDesktopActiveCd) return;
+    const id = window.setInterval(() => setCdNow(Date.now()), 80);
+    return () => window.clearInterval(id);
+  }, [hasDesktopActiveCd]);
+
+  // Also sync cdNow whenever cooldowns map updates so timer starts immediately on cast
+  useEffect(() => {
+    if (!isMobile) setCdNow(Date.now());
+  }, [cooldowns, isMobile]);
+
+  const getDesktopSkillCd = (stid: number) => {
+    const skTpl = catalog.skills[String(stid)];
+    const skState = player.skills.find((s) => s.templateId === stid);
+    const point = skState?.point ?? 1;
+    const totalCd = getSkillCooldownMs(skTpl, point);
+    const manaCost = getSkillManaCost(stid, skTpl, point);
+    const until = cooldowns[stid] ?? 0;
+    const remaining = Math.max(0, until - cdNow);
+    const pct = remaining > 0 ? Math.min(1, remaining / totalCd) : 0;
+    return { skTpl, remaining, pct, notEnoughMana: player.mp < manaCost };
+  };
+
+  const formatCdLabel = (ms: number) => (ms >= 10000 ? `${Math.ceil(ms / 1000)}s` : `${(ms / 1000).toFixed(1)}`);
 
   useEffect(() => {
     if (mobileChatOpen) {
@@ -124,7 +162,7 @@ export default function Hud({
 
   useEffect(() => {
     if ((player.activeEffects?.length ?? 0) === 0) return;
-    const id = window.setInterval(() => setNowTs(Date.now()), 250);
+    const id = window.setInterval(() => setNowTs(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, [player.activeEffects?.length]);
 
@@ -151,8 +189,18 @@ export default function Hud({
 
   const hpPct = Math.max(0, Math.min(100, (player.hp / Math.max(1, player.maxHp)) * 100));
   const mpPct = Math.max(0, Math.min(100, (player.mp / Math.max(1, player.maxMp)) * 100));
-  const expPct = Math.max(0, Math.min(100, (player.exp / Math.max(1, player.expToNext)) * 100));
-  const expLabel = expPct < 1 && expPct > 0 ? expPct.toFixed(2) : expPct.toFixed(1);
+  const rawExpPct = (player.exp / Math.max(1, player.expToNext)) * 100;
+  const expPct = Math.max(0, Math.min(100, rawExpPct));
+  const isNegativeExp = player.exp < 0;
+  const expLabel = isNegativeExp
+    ? rawExpPct.toFixed(2)
+    : expPct < 1 && expPct > 0
+      ? expPct.toFixed(2)
+      : expPct.toFixed(1);
+  const pkPoints = player.pkPoints ?? 0;
+  const pkMobProgress = player.pkMobProgress ?? 0;
+  const pkLocked = pkPoints >= 10;
+  const pkPct = Math.max(0, Math.min(100, (pkPoints / 10) * 100));
 
   const hpCount = player.bag
     .filter((i) => catalog.items[String(i.templateId)]?.type === 16)
@@ -162,6 +210,9 @@ export default function Hud({
     .reduce((sum, i) => sum + i.quantity, 0);
 
   const activeQuest = getActiveQuestDef(player.task.taskId);
+  const questNpcName = getQuestNpcName(activeQuest.npcId);
+  const questNpcMap = getQuestNpcMapName(activeQuest.npcMapId);
+  const questStep = player.task.step;
 
   useEffect(() => {
     const canvas = miniRef.current;
@@ -256,7 +307,7 @@ export default function Hud({
                     className="h-full bg-gradient-to-r from-[#b45309] via-[#eab308] to-[#fde047] transition-all duration-150"
                     style={{ width: `${expPct}%` }}
                   />
-                  <span className="absolute inset-0 flex items-center justify-center text-[7px] font-bold font-num text-white drop-shadow">
+                  <span className={`absolute inset-0 flex items-center justify-center text-[7px] font-bold font-num drop-shadow ${isNegativeExp ? 'text-[#fca5a5]' : 'text-white'}`}>
                     EXP {expLabel}%
                   </span>
                 </div>
@@ -264,12 +315,33 @@ export default function Hud({
                 {/* Yen */}
                 <div className="flex items-center justify-between gap-1 text-[9px] font-num text-[#f2dfb9]">
                   <span className="text-[#fde047] truncate">{player.yen.toLocaleString('vi-VN')} Yên</span>
-                  <span className="text-[#d6ba92] shrink-0">
+                  <span className={`shrink-0 ${isNegativeExp ? 'text-[#f87171]' : 'text-[#d6ba92]'}`}>
                     {Math.round(player.exp).toLocaleString('vi-VN')}/{Math.round(player.expToNext).toLocaleString('vi-VN')}
                   </span>
                 </div>
               </div>
             </div>
+
+            {/* Hiếu chiến bar (Mobile) */}
+            {(pkPoints > 0 || player.pkMode) && (
+              <div className="w-full rounded-lg bg-[#240d0d]/92 border border-[#ef4444]/85 px-2 py-1 space-y-0.5">
+                <div className="flex items-center justify-between text-[9px] font-bold">
+                  <span className="text-[#fca5a5] flex items-center gap-1">
+                    <Skull className="w-3 h-3" />
+                    Hiếu chiến {pkPoints}/10
+                  </span>
+                  <span className="text-[#fde68a] font-num">
+                    {pkLocked ? 'Khóa HP/MP/Ăn!' : `Farm ${pkMobProgress}/5`}
+                  </span>
+                </div>
+                <div className="h-1.5 rounded bg-[#140707] overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-200 ${pkLocked ? 'bg-[#ef4444]' : 'bg-gradient-to-r from-[#b91c1c] to-[#f97316]'}`}
+                    style={{ width: `${pkPct}%` }}
+                  />
+                </div>
+              </div>
+            )}
 
             {/* Active Timed Consumables / Buffs Strip (Mobile) */}
             {activeEffects.length > 0 && (
@@ -320,13 +392,23 @@ export default function Hud({
             <button
               type="button"
               onClick={() => onOpenPanel('tasks')}
-              className="w-full text-left bg-[#1f150e]/82 border border-[#7c5630]/80 rounded-lg px-2 py-1 active:scale-[0.99]"
+              className={`w-full text-left rounded-lg px-2 py-1 active:scale-[0.99] border ${
+                questStep === 2
+                  ? 'bg-[#0f291e]/90 border-[#22c55e]/85'
+                  : questStep === 0
+                    ? 'bg-[#172336]/90 border-[#38bdf8]/80'
+                    : 'bg-[#1f150e]/82 border-[#7c5630]/80'
+              }`}
             >
               <div className="text-[10px] font-bold text-[#ffd97d] truncate">
                 {activeQuest.repeatable ? '∞' : `#${activeQuest.id + 1}/100`} · {activeQuest.name}
               </div>
-              <div className="text-[9px] text-[#e5cfa8] truncate">
-                {activeQuest.targetLabel} ({Math.min(player.task.count, activeQuest.requiredCount)}/{activeQuest.requiredCount})
+              <div className={`text-[9px] truncate ${questStep === 2 ? 'text-[#86efac] font-semibold' : questStep === 0 ? 'text-[#7dd3fc] font-semibold' : 'text-[#e5cfa8]'}`}>
+                {questStep === 0
+                  ? `Gặp ${questNpcName} (${questNpcMap}) nhận NV`
+                  : questStep === 2
+                    ? `Xong! Về gặp ${questNpcName} (${questNpcMap}) nhận quà`
+                    : `${activeQuest.targetLabel} (${Math.min(player.task.count, activeQuest.requiredCount)}/${activeQuest.requiredCount})`}
               </div>
             </button>
           </div>
@@ -349,69 +431,116 @@ export default function Hud({
           {/* Top-Right: Map Tag + Fullscreen Rotate + Chat + Menu + FPS/Ping */}
           <div className="pointer-events-auto flex flex-col items-end gap-1">
             <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              onClick={() => onOpenPanel('worldmap')}
-              className="nso-panel rounded-lg px-2 py-1.5 text-right max-w-[130px] hidden xs:block"
-            >
-              <div className="text-[10px] font-bold text-[#ffd97d] truncate">{map.name}</div>
-              <div className="text-[9px] font-num text-[#7dd3fc]">Khu {zoneId}</div>
-            </button>
-
-            {!isFullscreen && (
               <button
                 type="button"
-                onClick={onRequestLandscape}
-                className="nso-btn-secondary w-11 h-11 rounded-xl flex items-center justify-center shadow-md"
-                title="Toàn màn hình & Xoay ngang"
-                aria-label="Toàn màn hình"
+                onClick={() => {
+                  setMobileChatOpen(false);
+                  setMobileMenuOpen(false);
+                  onOpenPanel('worldmap');
+                }}
+                className="nso-panel border-[#7c5630] hover:border-[#f4b942] rounded-xl px-2.5 h-11 text-right max-w-[136px] flex flex-col justify-center shadow-md border transition-colors"
+                title="Mở bản đồ thế giới"
+                aria-label="Mở bản đồ thế giới"
               >
-                <Maximize2 className="w-4 h-4 text-[#ffd97d]" />
+                <div className="text-[10px] font-bold text-[#ffd97d] truncate leading-tight">
+                  {map.name}
+                </div>
+                <div className="text-[9px] font-num text-[#7dd3fc] whitespace-nowrap leading-tight">
+                  Khu chung · {players.length} ng
+                </div>
               </button>
-            )}
 
-            <button
-              type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                setMobileChatOpen((v) => !v);
-              }}
-              className={`relative w-11 h-11 rounded-xl flex items-center justify-center shadow-md ${
-                mobileChatOpen ? 'nso-btn' : 'nso-btn-secondary'
-              }`}
-              title="Mở khung chat"
-              aria-label="Mở khung chat"
-            >
-              <MessageCircle className="w-5 h-5 text-[#ffd97d]" />
-              {unreadChatCount > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#ef4444] border border-[#fecaca] text-[9px] font-bold text-white flex items-center justify-center font-num">
-                  {unreadChatCount > 9 ? '9+' : unreadChatCount}
-                </span>
+              {!isFullscreen && (
+                <button
+                  type="button"
+                  onClick={onRequestLandscape}
+                  className="nso-btn-secondary w-11 h-11 rounded-xl flex items-center justify-center shadow-md"
+                  title="Toàn màn hình & Xoay ngang"
+                  aria-label="Toàn màn hình"
+                >
+                  <Maximize2 className="w-4 h-4 text-[#ffd97d]" />
+                </button>
               )}
-            </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setMobileChatOpen(false);
-                setMobileMenuOpen(true);
-              }}
-              className="relative nso-btn w-11 h-11 rounded-xl flex items-center justify-center shadow-md"
-              title="Mở bảng thông tin & tính năng"
-              aria-label="Mở menu thông tin"
-            >
-              <LayoutGrid className="w-5 h-5" />
-              {pendingUnspentPoints > 0 && (
-                <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#dc2626] border border-[#fecaca] text-[9px] font-bold text-white flex items-center justify-center font-num">
-                  {pendingUnspentPoints}
-                </span>
-              )}
-            </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileMenuOpen(false);
+                  setMobileChatOpen((v) => !v);
+                }}
+                className={`relative w-11 h-11 rounded-xl flex items-center justify-center shadow-md ${
+                  mobileChatOpen ? 'nso-btn' : 'nso-btn-secondary'
+                }`}
+                title="Mở khung chat"
+                aria-label="Mở khung chat"
+              >
+                <MessageCircle className="w-5 h-5 text-[#ffd97d]" />
+                {unreadChatCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#ef4444] border border-[#fecaca] text-[9px] font-bold text-white flex items-center justify-center font-num">
+                    {unreadChatCount > 9 ? '9+' : unreadChatCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileChatOpen(false);
+                  setMobileMenuOpen(false);
+                  onOpenPanel('social');
+                }}
+                className="relative nso-btn-secondary w-11 h-11 rounded-xl flex items-center justify-center shadow-md"
+                title="Người chơi & Bạn bè"
+                aria-label="Người chơi & Bạn bè"
+              >
+                <Users className="w-5 h-5 text-[#ffd97d]" />
+                {socialBadgeCount > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#dc2626] border border-[#fecaca] text-[9px] font-bold text-white flex items-center justify-center font-num">
+                    {socialBadgeCount > 9 ? '9+' : socialBadgeCount}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setMobileChatOpen(false);
+                  setMobileMenuOpen(true);
+                }}
+                className="relative nso-btn w-11 h-11 rounded-xl flex items-center justify-center shadow-md"
+                title="Mở bảng thông tin & tính năng"
+                aria-label="Mở menu thông tin"
+              >
+                <LayoutGrid className="w-5 h-5" />
+                {pendingUnspentPoints > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[16px] h-[16px] px-1 rounded-full bg-[#dc2626] border border-[#fecaca] text-[9px] font-bold text-white flex items-center justify-center font-num">
+                    {pendingUnspentPoints}
+                  </span>
+                )}
+              </button>
             </div>
-            <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#1a110b]/82 border border-[#7c5630]/75 text-[10px] font-num font-semibold shadow-sm">
-              <span className={fpsTone}>FPS {fps}</span>
-              <span className="text-[#6e4c2d]" aria-hidden="true">|</span>
-              <span className={pingTone}>{pingMs === null ? 'Ping --' : `${pingMs}ms`}</span>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={isSafeMap && !player.pkMode}
+                onClick={onTogglePkMode}
+                className={`px-2 py-0.5 rounded-md text-[10px] font-bold border flex items-center gap-1 shadow-sm transition-colors ${
+                  player.pkMode
+                    ? 'bg-[#991b1b] border-[#fca5a5] text-white'
+                    : isSafeMap
+                      ? 'bg-[#1a110b]/60 border-[#5a422b]/60 text-[#8a6e51] opacity-70'
+                      : 'bg-[#1a110b]/85 border-[#991b1b]/80 text-[#fca5a5]'
+                }`}
+                title={isSafeMap ? 'Không thể bật Đồ sát trong Làng/Trường' : 'Bật/Tắt Đồ sát tự đánh'}
+              >
+                <Skull className="w-3 h-3" />
+                {player.pkMode ? 'Đồ sát: BẬT' : 'Đồ sát'}
+              </button>
+              <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-md bg-[#1a110b]/82 border border-[#7c5630]/75 text-[10px] font-num font-semibold shadow-sm">
+                <span className={fpsTone}>FPS {fps}</span>
+                <span className="text-[#6e4c2d]" aria-hidden="true">|</span>
+                <span className={pingTone}>{pingMs === null ? 'Ping --' : `${pingMs}ms`}</span>
+              </div>
             </div>
           </div>
         </div>
@@ -580,6 +709,7 @@ export default function Hud({
             map={map}
             zoneId={zoneId}
             zoneCounts={zoneCounts}
+            socialBadgeCount={socialBadgeCount}
             isFullscreen={isFullscreen}
             onClose={() => setMobileMenuOpen(false)}
             onOpenPanel={onOpenPanel}
@@ -650,7 +780,7 @@ export default function Hud({
                 className="h-full bg-gradient-to-r from-[#b45309] via-[#eab308] to-[#fde047] transition-all duration-150"
                 style={{ width: `${expPct}%` }}
               />
-              <span className="absolute inset-0 flex items-center justify-center text-[8px] font-bold font-num text-white drop-shadow">
+              <span className={`absolute inset-0 flex items-center justify-center text-[8px] font-bold font-num drop-shadow ${isNegativeExp ? 'text-[#fca5a5]' : 'text-white'}`}>
                 EXP {Math.round(player.exp).toLocaleString('vi-VN')}/{Math.round(player.expToNext).toLocaleString('vi-VN')} ({expLabel}%)
               </span>
             </div>
@@ -662,6 +792,27 @@ export default function Hud({
             </div>
           </div>
         </div>
+
+        {/* Hiếu chiến bar (Desktop) */}
+        {(pkPoints > 0 || player.pkMode) && (
+          <div className="w-full rounded-xl bg-[#240d0d]/92 border border-[#ef4444]/85 px-3 py-1.5 space-y-1 shadow-md">
+            <div className="flex items-center justify-between text-[10px] font-bold">
+              <span className="text-[#fca5a5] flex items-center gap-1">
+                <Skull className="w-3.5 h-3.5" />
+                Hiếu chiến: {pkPoints}/10
+              </span>
+              <span className={pkLocked ? 'text-[#f87171]' : 'text-[#fde68a]'}>
+                {pkLocked ? 'KHÓA HP/MP/Thức ăn!' : `Farm ${pkMobProgress}/5 quái giảm 1`}
+              </span>
+            </div>
+            <div className="h-2 rounded bg-[#140707] border border-[#6e2424] overflow-hidden">
+              <div
+                className={`h-full transition-all duration-200 ${pkLocked ? 'bg-[#ef4444]' : 'bg-gradient-to-r from-[#b91c1c] to-[#f97316]'}`}
+                style={{ width: `${pkPct}%` }}
+              />
+            </div>
+          </div>
+        )}
 
         {/* Active Timed Consumables / Buffs Strip (Desktop) */}
         {activeEffects.length > 0 && (
@@ -742,13 +893,9 @@ export default function Hud({
               <span className="text-[11px] font-bold text-[#ffd97d] truncate max-w-[112px]">
                 {map.name}
               </span>
-              <button
-                type="button"
-                onClick={() => setShowZones((v) => !v)}
-                className="text-[10px] font-num px-1.5 py-0.5 rounded bg-[#211610] border border-[#7c5630] text-[#7dd3fc] hover:border-[#f4b942] whitespace-nowrap"
-              >
-                Khu {zoneId}
-              </button>
+              <span className="text-[10px] font-num px-1.5 py-0.5 rounded bg-[#211610] border border-[#7c5630] text-[#7dd3fc] whitespace-nowrap">
+                Khu chung
+              </span>
             </div>
             <div
               onClick={() => onOpenPanel('worldmap')}
@@ -765,31 +912,31 @@ export default function Hud({
                 {players.length} người
               </span>
             </div>
-
-            {showZones && (
-              <div className="mt-1.5 grid grid-cols-5 gap-1">
-                {zoneCounts.map((cnt, z) => (
-                  <button
-                    key={z}
-                    type="button"
-                    onClick={() => {
-                      onSwitchZone(z);
-                      setShowZones(false);
-                    }}
-                    className={`py-0.5 text-[10px] font-num rounded border ${
-                      z === zoneId
-                        ? 'bg-[#b8732a] border-[#f4c87a] text-white'
-                        : 'bg-[#1a120c] border-[#6e4c2d] text-[#d4b891] hover:border-[#f4b942]'
-                    }`}
-                  >
-                    {z} ({cnt})
-                  </button>
-                ))}
-              </div>
-            )}
           </div>
 
           <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={isSafeMap && !player.pkMode}
+              onClick={onTogglePkMode}
+              className={`h-8 px-2 rounded-lg text-[10px] font-bold border flex items-center gap-1 transition-colors ${
+                player.pkMode
+                  ? 'bg-[#991b1b] border-[#fca5a5] text-white shadow-[0_0_8px_rgba(239,68,68,0.65)]'
+                  : isSafeMap
+                    ? 'nso-btn-secondary opacity-50 cursor-not-allowed text-[#9f8262]'
+                    : 'nso-btn-secondary border-[#991b1b]/80 text-[#fca5a5] hover:border-[#ef4444]'
+              }`}
+              title={
+                isSafeMap
+                  ? 'Không thể bật Đồ sát trong Làng hoặc Trường học'
+                  : player.pkMode
+                    ? 'Tắt chế độ Đồ sát'
+                    : 'Bật Đồ sát (tự động tấn công người chơi bật PK trong tầm)'
+              }
+            >
+              <Skull className="w-3.5 h-3.5" />
+              <span>{player.pkMode ? 'Đồ sát' : 'PK'}</span>
+            </button>
             <button
               type="button"
               onClick={() => onOpenPanel('npcguide')}
@@ -830,15 +977,45 @@ export default function Hud({
       <button
         type="button"
         onClick={() => onOpenPanel('tasks')}
-        className="pointer-events-auto self-start mt-1.5 hidden sm:flex flex-col items-start text-left bg-[#1f150e]/75 hover:bg-[#2a1c13]/90 border border-[#7c5630]/75 rounded-lg px-2.5 py-1.5 max-w-[260px]"
+        className={`pointer-events-auto self-start mt-1.5 hidden sm:flex flex-col items-start text-left rounded-lg px-2.5 py-1.5 max-w-[280px] border transition-colors ${
+          questStep === 2
+            ? 'bg-[#0f291e]/85 hover:bg-[#133828]/95 border-[#22c55e]/85'
+            : questStep === 0
+              ? 'bg-[#172336]/85 hover:bg-[#1d2e47]/95 border-[#38bdf8]/80'
+              : 'bg-[#1f150e]/75 hover:bg-[#2a1c13]/90 border-[#7c5630]/75'
+        }`}
       >
         <span className="text-[10px] font-bold text-[#ffd97d] line-clamp-1">
           {activeQuest.repeatable ? '∞' : `#${activeQuest.id + 1}/100`} · {activeQuest.name}
         </span>
-        <span className="text-[10px] text-[#e5cfa8] line-clamp-1">
-          {activeQuest.targetLabel} ({Math.min(player.task.count, activeQuest.requiredCount)}/{activeQuest.requiredCount})
-        </span>
-        <span className="text-[9px] text-[#c7a982] line-clamp-1">{activeQuest.locationHint}</span>
+        {questStep === 0 ? (
+          <>
+            <span className="text-[10px] font-semibold text-[#7dd3fc] line-clamp-1">
+              Chưa nhận · Gặp {questNpcName}
+            </span>
+            <span className="text-[9px] text-[#bae6fd] line-clamp-1">
+              Vị trí: {questNpcMap}
+            </span>
+          </>
+        ) : questStep === 2 ? (
+          <>
+            <span className="text-[10px] font-semibold text-[#86efac] line-clamp-1">
+              ✓ Đã xong mục tiêu! Về gặp {questNpcName}
+            </span>
+            <span className="text-[9px] text-[#bbf7d0] line-clamp-1">
+              Trả NV & nhận thưởng tại: {questNpcMap}
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="text-[10px] text-[#e5cfa8] line-clamp-1">
+              {activeQuest.targetLabel} ({Math.min(player.task.count, activeQuest.requiredCount)}/{activeQuest.requiredCount})
+            </span>
+            <span className="text-[9px] text-[#c7a982] line-clamp-1">
+              {activeQuest.locationHint} · Trả tại {questNpcName}
+            </span>
+          </>
+        )}
       </button>
 
       {/* Dead Overlay */}
@@ -971,6 +1148,7 @@ export default function Hud({
               { id: 'skills' as const, label: 'Kỹ năng', icon: BookOpen, badge: player.skillPoints },
               { id: 'tasks' as const, label: 'Nhiệm vụ', icon: ScrollText, badge: 0 },
               { id: 'worldmap' as const, label: 'Bản đồ', icon: MapIcon, badge: 0 },
+              { id: 'social' as const, label: 'Bạn bè', icon: Users, badge: socialBadgeCount },
               { id: 'notebook' as const, label: 'Sổ tay', icon: BookMarked, badge: 0 },
             ].map((btn) => (
               <button
@@ -1019,24 +1197,60 @@ export default function Hud({
                 </button>
               </div>
 
-              {/* 5 Skill Slots */}
+              {/* 5 Skill Slots with live cooldown sweep & countdown */}
               <div className="flex items-center gap-1">
                 {player.hotbar.map((stid, i) => {
-                  const skTpl = stid !== null ? catalog.skills[String(stid)] : undefined;
+                  if (stid === null) {
+                    return (
+                      <button
+                        key={i}
+                        type="button"
+                        onClick={() => onOpenPanel('skills')}
+                        className="relative w-10 h-10 rounded-lg nso-slot flex items-center justify-center hover:border-[#f4b942] active:scale-95 transition-transform"
+                        title={`Ô chiêu ${i + 1}`}
+                      >
+                        <span className="text-[10px] text-[#6e523a]">—</span>
+                        <span className="absolute top-0.5 left-1 text-[9px] font-num font-bold text-[#ffd97d]/85">
+                          {i + 1}
+                        </span>
+                      </button>
+                    );
+                  }
+                  const cd = getDesktopSkillCd(stid);
                   return (
                     <button
                       key={i}
                       type="button"
-                      onClick={() => stid !== null && onAttack(stid)}
-                      className="relative w-10 h-10 rounded-lg nso-slot flex items-center justify-center hover:border-[#f4b942] active:scale-95 transition-transform"
-                      title={skTpl ? `${skTpl.name} (${i + 1})` : `Ô chiêu ${i + 1}`}
+                      onClick={() => onAttack(stid)}
+                      className={`relative w-10 h-10 rounded-lg nso-slot overflow-hidden flex items-center justify-center hover:border-[#f4b942] active:scale-95 transition-transform ${
+                        cd.notEnoughMana ? 'opacity-55 border-[#64748b]' : ''
+                      }`}
+                      title={
+                        cd.skTpl
+                          ? `${cd.skTpl.name} (${i + 1})${cd.remaining > 0 ? ` · Hồi ${formatCdLabel(cd.remaining)}` : ''}`
+                          : `Ô chiêu ${i + 1}`
+                      }
                     >
-                      {skTpl ? (
-                        <img src={getIconUrl(skTpl.iconId)} alt={skTpl.name} className="w-7 h-7 pixelated" />
+                      {cd.skTpl ? (
+                        <img src={getIconUrl(cd.skTpl.iconId)} alt={cd.skTpl.name} className="w-7 h-7 pixelated" />
                       ) : (
                         <span className="text-[10px] text-[#6e523a]">—</span>
                       )}
-                      <span className="absolute top-0.5 left-1 text-[9px] font-num font-bold text-[#ffd97d]/85">
+
+                      {cd.remaining > 0 && (
+                        <div
+                          className="absolute inset-0 flex items-center justify-center"
+                          style={{
+                            background: `conic-gradient(rgba(10, 8, 6, 0.78) ${Math.round(cd.pct * 360)}deg, transparent 0deg)`,
+                          }}
+                        >
+                          <span className="text-[10px] font-num font-bold text-[#fde68a] drop-shadow">
+                            {formatCdLabel(cd.remaining)}
+                          </span>
+                        </div>
+                      )}
+
+                      <span className="absolute top-0.5 left-1 text-[9px] font-num font-bold text-[#ffd97d]/85 drop-shadow">
                         {i + 1}
                       </span>
                     </button>
@@ -1056,14 +1270,31 @@ export default function Hud({
               >
                 Nhảy
               </button>
-              <button
-                type="button"
-                onClick={() => onAttack(player.hotbar[0] ?? 0)}
-                className="nso-btn w-12 h-12 rounded-xl flex items-center justify-center active:scale-95"
-                title="Đánh (J / Enter)"
-              >
-                <Swords className="w-6 h-6" />
-              </button>
+              {(() => {
+                const primaryCd = getDesktopSkillCd(player.hotbar[0] ?? 0);
+                return (
+                  <button
+                    type="button"
+                    onClick={() => onAttack(player.hotbar[0] ?? 0)}
+                    className="relative overflow-hidden nso-btn w-12 h-12 rounded-xl flex items-center justify-center active:scale-95"
+                    title="Đánh (J / Enter)"
+                  >
+                    <Swords className="w-6 h-6" />
+                    {primaryCd.remaining > 0 && (
+                      <div
+                        className="absolute inset-0 flex items-center justify-center"
+                        style={{
+                          background: `conic-gradient(rgba(10, 8, 6, 0.72) ${Math.round(primaryCd.pct * 360)}deg, transparent 0deg)`,
+                        }}
+                      >
+                        <span className="text-[11px] font-num font-bold text-[#fde68a] drop-shadow">
+                          {formatCdLabel(primaryCd.remaining)}
+                        </span>
+                      </div>
+                    )}
+                  </button>
+                );
+              })()}
             </div>
           </div>
         </div>

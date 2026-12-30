@@ -1,21 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Maximize2, Smartphone } from 'lucide-react';
-import type {
-  ChatMessage,
-  GameCatalog,
-  ItemDropState,
-  LeaderboardEntry,
-  MapTemplate,
-  MobRuntimeState,
-  NpcDialogPayload,
-  PrivatePlayerData,
-  PublicPlayerState,
-  ServerWsMessage,
+import {
+  getSkillCooldownMs,
+  getSkillManaCost,
+  type ChatMessage,
+  type DuelActivePayload,
+  type DuelInvitePayload,
+  type GameCatalog,
+  type ItemDropState,
+  type LeaderboardEntry,
+  type MapTemplate,
+  type MobRuntimeState,
+  type NpcDialogPayload,
+  type PrivateChatMessage,
+  type PrivatePlayerData,
+  type PublicPlayerState,
+  type ServerWsMessage,
+  type SocialStatePayload,
+  type TradeInvitePayload,
+  type TradeSessionPayload,
 } from '../shared/types.ts';
 import AdminDashboard from './components/AdminDashboard.tsx';
 import AuthScreen from './components/AuthScreen.tsx';
 import GameModal from './components/GameModal.tsx';
 import Hud, { type ActivePanel } from './components/Hud.tsx';
+import SocialPanel from './components/SocialPanel.tsx';
+import TradeDuelOverlay from './components/TradeDuelOverlay.tsx';
 import { useMobileGameMode } from './hooks/useMobileGameMode.ts';
 import { preloadCoreAssets, preloadSkillAssets } from './game/assets.ts';
 import {
@@ -40,13 +50,38 @@ interface ToastItem {
   tone: 'info' | 'success' | 'warn' | 'error';
 }
 
+const SESSION_STORAGE_KEY = 'nso_session_token';
+const SAFE_MAP_IDS = new Set([1, 10, 22, 27, 72]);
+const EMPTY_SOCIAL: SocialStatePayload = { friends: [], incoming: [], outgoing: [] };
+
+function readStoredToken(): string | null {
+  try {
+    return window.localStorage.getItem(SESSION_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredToken(value: string | null): void {
+  try {
+    if (value) {
+      window.localStorage.setItem(SESSION_STORAGE_KEY, value);
+    } else {
+      window.localStorage.removeItem(SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage quota / private mode failures
+  }
+}
+
 export default function App() {
   const [catalog, setCatalog] = useState<GameCatalog | null>(null);
   const [token, setToken] = useState<string | null>(null);
+  const [restoringSession, setRestoringSession] = useState<boolean>(() => Boolean(readStoredToken()));
   const [player, setPlayer] = useState<PrivatePlayerData | null>(null);
   const [map, setMap] = useState<MapTemplate | null>(null);
   const [zoneId, setZoneId] = useState(0);
-  const [zoneCounts, setZoneCounts] = useState<number[]>([0, 0, 0, 0, 0]);
+  const [zoneCounts, setZoneCounts] = useState<number[]>([0]);
   const [players, setPlayers] = useState<PublicPlayerState[]>([]);
   const [mobs, setMobs] = useState<MobRuntimeState[]>([]);
   const [drops, setDrops] = useState<ItemDropState[]>([]);
@@ -64,6 +99,13 @@ export default function App() {
   const [dismissedPortraitPrompt, setDismissedPortraitPrompt] = useState(false);
   const [fps, setFps] = useState(60);
   const [pingMs, setPingMs] = useState<number | null>(null);
+  const [social, setSocial] = useState<SocialStatePayload>(EMPTY_SOCIAL);
+  const [pmThreads, setPmThreads] = useState<Record<string, PrivateChatMessage[]>>({});
+  const [unreadPmByPeer, setUnreadPmByPeer] = useState<Record<string, number>>({});
+  const [tradeInvite, setTradeInvite] = useState<TradeInvitePayload | null>(null);
+  const [activeTrade, setActiveTrade] = useState<TradeSessionPayload | null>(null);
+  const [duelInvite, setDuelInvite] = useState<DuelInvitePayload | null>(null);
+  const [activeDuel, setActiveDuel] = useState<DuelActivePayload | null>(null);
 
   const { isMobile, isPortrait, isFullscreen, requestLandscapeFullscreen } = useMobileGameMode();
 
@@ -100,9 +142,13 @@ export default function App() {
     attackAnimUntil: 0,
   });
   const lastMoveSendRef = useRef(0);
+  const lastSentMoveRef = useRef<{ x: number; y: number; vx: number; vy: number; dir: number; state: string } | null>(null);
   const lastWaypointRef = useRef(0);
   const spawnBlockedWaypointsRef = useRef<Set<number>>(new Set());
   const lastMobUiSyncRef = useRef(0);
+  const lastAutoPkCheckRef = useRef(0);
+  const activePanelRef = useRef<ActivePanel>(null);
+  const triggerAttackRef = useRef<(skillTemplateId?: number) => void>(() => {});
   const fpsCounterRef = useRef({ frames: 0, lastAt: 0 });
 
   const pushToast = useCallback((text: string, tone: ToastItem['tone'] = 'info') => {
@@ -142,7 +188,10 @@ export default function App() {
     selfRef.current = null;
     selectedMobRef.current = null;
     selectedNpcRef.current = null;
+    lastSentMoveRef.current = null;
+    writeStoredToken(null);
     setToken(null);
+    setRestoringSession(false);
     setPlayer(null);
     setMap(null);
     setPlayers([]);
@@ -154,6 +203,13 @@ export default function App() {
     setActivePanel(null);
     setNpcDialog(null);
     setActiveStoreType(null);
+    setSocial(EMPTY_SOCIAL);
+    setPmThreads({});
+    setUnreadPmByPeer({});
+    setTradeInvite(null);
+    setActiveTrade(null);
+    setDuelInvite(null);
+    setActiveDuel(null);
   }, []);
 
   const handleLogout = useCallback(async () => {
@@ -168,7 +224,7 @@ export default function App() {
     pushToast('Đã đăng xuất.', 'info');
   }, [pushToast, resetClientSession, token]);
 
-  // Load game catalog once at startup
+  // Load game catalog once at startup & restore saved login session if present
   useEffect(() => {
     preloadCoreAssets();
     fetch('/api/game/catalog')
@@ -180,6 +236,47 @@ export default function App() {
       .catch(() => {
         pushToast('Không thể tải dữ liệu game.', 'error');
       });
+
+    const saved = readStoredToken();
+    if (!saved) {
+      setRestoringSession(false);
+      return;
+    }
+
+    let cancelled = false;
+    fetch('/api/auth/me', {
+      headers: { Authorization: `Bearer ${saved}` },
+    })
+      .then(async (res) => {
+        if (cancelled) return;
+        if (res.status === 401 || res.status === 403) {
+          writeStoredToken(null);
+          setRestoringSession(false);
+          return;
+        }
+        if (!res.ok) {
+          // Transient server/DB hiccup: keep stored token so player can retry without re-logging in
+          pushToast('Máy chủ đang bận, hãy thử tải lại sau giây lát.', 'warn');
+          setRestoringSession(false);
+          return;
+        }
+        const data = (await res.json()) as { player?: PrivatePlayerData };
+        if (data.player) {
+          selfRef.current = data.player;
+          setPlayer(data.player);
+          setToken(saved);
+        }
+        setRestoringSession(false);
+      })
+      .catch(() => {
+        if (cancelled) return;
+        pushToast('Chưa thể kết nối máy chủ để khôi phục phiên.', 'warn');
+        setRestoringSession(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
   }, [pushToast]);
 
   // Keep refs synced with state
@@ -189,6 +286,9 @@ export default function App() {
   useEffect(() => {
     selectedNpcRef.current = selectedNpcId;
   }, [selectedNpcId]);
+  useEffect(() => {
+    activePanelRef.current = activePanel;
+  }, [activePanel]);
 
   // Preload all skill effect & projectile sprites for learned skills + hotbar so first cast renders smoothly
   useEffect(() => {
@@ -201,29 +301,59 @@ export default function App() {
     preloadSkillAssets(Array.from(ids));
   }, [player?.skills, player?.hotbar, player?.classId]);
 
-  // Connect WebSocket once authenticated
+  // Connect WebSocket once authenticated (with automatic reconnect on transient drops)
   useEffect(() => {
     if (!token) return;
 
-    const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-    const wsUrl = `${proto}//${window.location.host}/ws`;
-    const ws = new WebSocket(wsUrl);
-    wsRef.current = ws;
+    let disposed = false;
+    let shouldReconnect = true;
+    let reconnectAttempt = 0;
+    let reconnectTimer: number | null = null;
+    let currentWs: WebSocket | null = null;
+    let pingIntervalId: number | null = null;
 
-    const sendPing = () => {
-      if (ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: 'ping', ts: Math.round(performance.now()) }));
+    const clearTimers = () => {
+      if (pingIntervalId !== null) {
+        window.clearInterval(pingIntervalId);
+        pingIntervalId = null;
+      }
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
       }
     };
 
-    ws.onopen = () => {
-      ws.send(JSON.stringify({ type: 'auth', token }));
-      sendPing();
-    };
+    const connect = () => {
+      if (disposed || !shouldReconnect) return;
 
-    const pingIntervalId = window.setInterval(sendPing, 2000);
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${proto}//${window.location.host}/ws`;
+      const ws = new WebSocket(wsUrl);
+      currentWs = ws;
+      wsRef.current = ws;
 
-    ws.onmessage = (event) => {
+      const sendPing = () => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'ping', ts: Math.round(performance.now()) }));
+        }
+      };
+
+      ws.onopen = () => {
+        if (disposed) {
+          ws.close(1000, 'Disposed');
+          return;
+        }
+        if (reconnectAttempt > 0) {
+          pushToast('Đã kết nối lại máy chủ!', 'success');
+        }
+        reconnectAttempt = 0;
+        ws.send(JSON.stringify({ type: 'auth', token }));
+        sendPing();
+        if (pingIntervalId !== null) window.clearInterval(pingIntervalId);
+        pingIntervalId = window.setInterval(sendPing, 2000);
+      };
+
+      ws.onmessage = (event) => {
       let msg: ServerWsMessage;
       try {
         msg = JSON.parse(event.data as string) as ServerWsMessage;
@@ -238,6 +368,8 @@ export default function App() {
           break;
 
         case 'auth:error':
+          shouldReconnect = false;
+          clearTimers();
           pushToast(msg.message, 'error');
           resetClientSession();
           break;
@@ -286,15 +418,19 @@ export default function App() {
         }
 
         case 'player:join':
-          if (!playersRef.current.has(msg.player.id)) {
-            playersRef.current.set(msg.player.id, msg.player);
-            setPlayers(Array.from(playersRef.current.values()));
-          }
+          playersRef.current.set(msg.player.id, msg.player);
+          setPlayers(Array.from(playersRef.current.values()));
           break;
 
         case 'player:leave':
           if (playersRef.current.delete(msg.playerId)) {
             setPlayers(Array.from(playersRef.current.values()));
+          }
+          break;
+
+        case 'zone:counts':
+          if (mapRef.current?.id === msg.mapId) {
+            setZoneCounts(msg.zoneCounts);
           }
           break;
 
@@ -463,6 +599,64 @@ export default function App() {
           setLeaderboard(msg.entries);
           break;
 
+        case 'social:state':
+          setSocial(msg.social);
+          break;
+
+        case 'pm:history':
+          setPmThreads((prev) => ({ ...prev, [msg.peerId]: msg.messages }));
+          break;
+
+        case 'pm:message': {
+          const meId = selfRef.current?.id;
+          const peerId = msg.msg.senderId === meId ? msg.msg.receiverId : msg.msg.senderId;
+          setPmThreads((prev) => {
+            const list = prev[peerId] ?? [];
+            if (list.some((item) => item.id === msg.msg.id)) return prev;
+            return { ...prev, [peerId]: [...list.slice(-79), msg.msg] };
+          });
+          if (msg.msg.senderId !== meId && activePanelRef.current !== 'social') {
+            setUnreadPmByPeer((prev) => ({ ...prev, [peerId]: (prev[peerId] ?? 0) + 1 }));
+            pushToast(`Tin nhắn mới từ ${msg.msg.senderName}`, 'info');
+          }
+          break;
+        }
+
+        case 'trade:invite':
+          setTradeInvite(msg.invite);
+          pushToast(`${msg.invite.fromName} mời bạn giao dịch!`, 'info');
+          break;
+
+        case 'trade:state':
+          setTradeInvite(null);
+          setActiveTrade(msg.trade);
+          break;
+
+        case 'trade:closed':
+          setActiveTrade(null);
+          if (msg.reason) pushToast(msg.reason, 'info');
+          break;
+
+        case 'duel:invite':
+          setDuelInvite(msg.invite);
+          pushToast(`${msg.invite.fromName} thách đấu PK Tỷ thí (${msg.invite.stakeYen.toLocaleString('vi-VN')} Yên)!`, 'warn');
+          break;
+
+        case 'duel:state':
+          setDuelInvite(null);
+          setActiveDuel(msg.duel);
+          break;
+
+        case 'duel:ended':
+          setActiveDuel(null);
+          pushToast(
+            msg.won
+              ? `Chiến thắng tỷ thí trước ${msg.opponentName}! +${Math.abs(msg.yenDelta).toLocaleString('vi-VN')} Yên`
+              : `Thua tỷ thí trước ${msg.opponentName}! -${Math.abs(msg.yenDelta).toLocaleString('vi-VN')} Yên`,
+            msg.won ? 'success' : 'warn',
+          );
+          break;
+
         case 'pong': {
           const rtt = Math.max(0, Math.round(performance.now() - msg.ts));
           if (rtt < 15000) {
@@ -473,19 +667,49 @@ export default function App() {
       }
     };
 
-    ws.onclose = () => {
-      if (wsRef.current === ws) {
-        wsRef.current = null;
-      }
-      setPingMs(null);
+      ws.onclose = (ev) => {
+        if (pingIntervalId !== null) {
+          window.clearInterval(pingIntervalId);
+          pingIntervalId = null;
+        }
+        if (wsRef.current === ws) {
+          wsRef.current = null;
+        }
+        setPingMs(null);
+
+        if (disposed || !shouldReconnect) return;
+        if (ev.code === 1000 && ev.reason === 'Logged in elsewhere') {
+          shouldReconnect = false;
+          pushToast('Tài khoản đang được đăng nhập ở thiết bị khác.', 'warn');
+          resetClientSession();
+          return;
+        }
+        if (ev.code === 1000 && ev.reason === 'Logout') {
+          shouldReconnect = false;
+          return;
+        }
+
+        const delay = Math.min(5000, 1500 * Math.pow(1.4, reconnectAttempt));
+        if (reconnectAttempt === 0) {
+          pushToast('Mất kết nối máy chủ, đang kết nối lại...', 'warn');
+        }
+        reconnectAttempt += 1;
+        reconnectTimer = window.setTimeout(connect, delay);
+      };
     };
 
+    connect();
+
     return () => {
-      window.clearInterval(pingIntervalId);
-      ws.close();
+      disposed = true;
+      shouldReconnect = false;
+      clearTimers();
+      if (currentWs) {
+        currentWs.close(1000, 'Logout');
+      }
       wsRef.current = null;
     };
-  }, [token, pushToast]);
+  }, [token, pushToast, resetClientSession]);
 
   // Helper actions
   const triggerAttack = useCallback(
@@ -505,19 +729,22 @@ export default function App() {
 
       const requestedId = skillTemplateId ?? p.hotbar[0] ?? 0;
       const learned = p.skills.find((s) => s.templateId === requestedId && s.point > 0);
-      const skillId = learned ? requestedId : 0;
+      const reqTpl = cat?.skills[String(requestedId)];
+      const skillId = learned && reqTpl && reqTpl.type !== 0 ? requestedId : 0;
       const skillTpl = cat?.skills[String(skillId)];
-      const lvlIdx = Math.max(0, Math.min(((learned?.point ?? 1) - 1), (skillTpl?.levels.length ?? 1) - 1));
-      const lvlData = skillTpl?.levels[lvlIdx];
-      const cdMs = Math.max(320, lvlData?.coolDown ?? 450);
-      const manaCost = skillId === 0 ? 0 : Math.max(4, lvlData?.manaUse ?? 10);
+      const skillPt = learned?.point ?? 1;
+      const cdMs = getSkillCooldownMs(skillTpl, skillPt);
+      const manaCost = getSkillManaCost(skillId, skillTpl, skillPt);
 
       const nowMs = Date.now();
       if (nowMs < (cooldownRef.current[skillId] ?? 0)) {
         return;
       }
       if (p.mp < manaCost) {
-        pushToast('Không đủ MP!', 'warn');
+        if (nowMs - (cooldownRef.current[-98] ?? 0) > 1200) {
+          cooldownRef.current = { ...cooldownRef.current, [-98]: nowMs };
+          pushToast('Không đủ MP!', 'warn');
+        }
         return;
       }
 
@@ -554,6 +781,10 @@ export default function App() {
     },
     [pushToast, sendWs],
   );
+
+  useEffect(() => {
+    triggerAttackRef.current = triggerAttack;
+  }, [triggerAttack]);
 
   const pickupNearestDrop = useCallback(() => {
     const body = physicsRef.current;
@@ -669,6 +900,12 @@ export default function App() {
       const dt = Math.min(0.05, Math.max(0.001, (now - prevTime) / 1000));
       prevTime = now;
 
+      // Skip canvas rendering while tab/app is backgrounded so mobile browsers never pile up frames
+      if (document.hidden) {
+        rafId = requestAnimationFrame(frame);
+        return;
+      }
+
       const canvas = canvasRef.current;
       const mp = mapRef.current;
       const cat = catalogRef.current;
@@ -707,18 +944,34 @@ export default function App() {
               selfPub.state = body.state;
             }
 
-            // Send throttled movement to server
+            // Send movement only when changed (plus gentle 3s heartbeat) to avoid spamming idle traffic
             if (now - lastMoveSendRef.current >= 55) {
-              lastMoveSendRef.current = now;
-              sendWs({
-                type: 'move',
-                x: Math.round(body.x),
-                y: Math.round(body.y),
-                vx: Math.round(body.vx),
-                vy: Math.round(body.vy),
-                dir: body.dir,
-                state: body.state,
-              });
+              const rx = Math.round(body.x);
+              const ry = Math.round(body.y);
+              const rvx = Math.round(body.vx);
+              const rvy = Math.round(body.vy);
+              const prevSent = lastSentMoveRef.current;
+              const moved =
+                !prevSent ||
+                prevSent.x !== rx ||
+                prevSent.y !== ry ||
+                prevSent.vx !== rvx ||
+                prevSent.vy !== rvy ||
+                prevSent.dir !== body.dir ||
+                prevSent.state !== body.state;
+              if (moved || now - lastMoveSendRef.current >= 3000) {
+                lastMoveSendRef.current = now;
+                lastSentMoveRef.current = { x: rx, y: ry, vx: rvx, vy: rvy, dir: body.dir, state: body.state };
+                sendWs({
+                  type: 'move',
+                  x: rx,
+                  y: ry,
+                  vx: rvx,
+                  vy: rvy,
+                  dir: body.dir,
+                  state: body.state,
+                });
+              }
             }
 
             // Check waypoint portal transition (unlock spawn-adjacent portals only after walking away)
@@ -765,6 +1018,42 @@ export default function App() {
                 }
               }
             }
+
+            // Đồ sát auto-attack: when pkMode is enabled outside safe maps, auto-attack any nearby alive player in range
+            if (
+              me.pkMode &&
+              !SAFE_MAP_IDS.has(mp.id) &&
+              me.equipment?.['1'] &&
+              now - lastAutoPkCheckRef.current >= 220
+            ) {
+              lastAutoPkCheckRef.current = now;
+              const isRangedCls = me.classId === 2 || me.classId === 4 || me.classId === 6;
+              const autoRangeX = isRangedCls ? 250 : 145;
+              const autoRangeY = 120;
+              let foundTarget: PublicPlayerState | null = null;
+              for (const other of playersRef.current.values()) {
+                if (other.id === me.id || other.hp <= 0) continue;
+                if (Math.abs(other.x - body.x) <= autoRangeX && Math.abs(other.y - body.y) <= autoRangeY) {
+                  foundTarget = other;
+                  break;
+                }
+              }
+              if (foundTarget) {
+                body.dir = foundTarget.x >= body.x ? 1 : -1;
+                // Sync latest position right before swinging so server hit detection matches visual distance
+                lastMoveSendRef.current = now;
+                sendWs({
+                  type: 'move',
+                  x: Math.round(body.x),
+                  y: Math.round(body.y),
+                  vx: Math.round(body.vx),
+                  vy: Math.round(body.vy),
+                  dir: body.dir,
+                  state: body.state,
+                });
+                triggerAttackRef.current();
+              }
+            }
           }
 
           // Compute crisp zoom level based on viewport height so classic NSO maps fill the screen generously
@@ -792,6 +1081,11 @@ export default function App() {
               dropAnimsRef.current.delete(id);
             }
           }
+          for (const [pid, bubble] of bubblesRef.current.entries()) {
+            if (now >= bubble.until) {
+              bubblesRef.current.delete(pid);
+            }
+          }
 
           renderGameWorld(ctx, viewW, viewH, {
             map: mp,
@@ -805,6 +1099,7 @@ export default function App() {
             collectingDrops: collectingDropsRef.current,
             selectedMobId: selectedMobRef.current,
             selectedNpcId: selectedNpcRef.current,
+            playerTask: me.task,
             fxList: fxRef.current,
             bubbles: bubblesRef.current,
             camX: camRef.current.x,
@@ -914,11 +1209,25 @@ export default function App() {
   );
   const selectedMob = selectedMobId ? mobs.find((m) => m.id === selectedMobId) ?? null : null;
 
+  if (restoringSession || (token && (!player || !map || !catalog))) {
+    return (
+      <div className="relative w-full h-full flex items-center justify-center bg-gradient-to-b from-[#1f1610] to-[#120b07] text-[#ffd97d]">
+        <div className="nso-panel rounded-xl px-6 py-4 text-center space-y-2">
+          <div className="text-sm font-bold">
+            {restoringSession ? 'Đang khôi phục phiên đăng nhập...' : 'Đang vào thế giới Ninja...'}
+          </div>
+          <div className="text-[11px] text-[#cbb08c]">Vui lòng chờ giây lát</div>
+        </div>
+      </div>
+    );
+  }
+
   if (!token || !player || !map || !catalog) {
     return (
       <div className="relative w-full h-full">
         <AuthScreen
           onAuthenticated={(tok, pl) => {
+            writeStoredToken(tok);
             setToken(tok);
             setPlayer(pl);
             selfRef.current = pl;
@@ -1013,9 +1322,18 @@ export default function App() {
         mobs={mobs}
         selectedMob={selectedMob}
         chatMessages={chatMessages}
+        socialBadgeCount={
+          social.incoming.length + Object.values(unreadPmByPeer).reduce((sum, n) => sum + n, 0)
+        }
+        isSafeMap={SAFE_MAP_IDS.has(map.id)}
+        onTogglePkMode={() => {
+          sendWs({ type: 'pk:toggle', enabled: !player.pkMode });
+        }}
         onOpenPanel={(panel) => {
           if (panel === 'leaderboard') {
             sendWs({ type: 'leaderboard:get' });
+          } else if (panel === 'social') {
+            sendWs({ type: 'social:get' });
           }
           setActivePanel((cur) => (cur === panel ? null : panel));
         }}
@@ -1053,7 +1371,7 @@ export default function App() {
       />
 
       <GameModal
-        panel={activePanel}
+        panel={activePanel === 'social' ? null : activePanel}
         player={player}
         catalog={catalog}
         npcDialog={npcDialog}
@@ -1095,8 +1413,13 @@ export default function App() {
           } else if (opt.action === 'travel' && opt.mapId !== undefined) {
             sendWs({ type: 'travel', mapId: opt.mapId });
             setActivePanel(null);
-          } else if (opt.action === 'heal' || opt.action === 'save' || opt.action === 'quest_complete') {
-            sendWs({ type: 'npc:action', action: opt.action });
+          } else if (
+            opt.action === 'heal' ||
+            opt.action === 'save' ||
+            opt.action === 'quest_accept' ||
+            opt.action === 'quest_complete'
+          ) {
+            sendWs({ type: 'npc:action', action: opt.action, npcId: npcDialog?.npcId });
             setActivePanel(null);
           } else if (opt.action === 'leaderboard') {
             sendWs({ type: 'leaderboard:get' });
@@ -1114,6 +1437,69 @@ export default function App() {
         }}
         onTravel={(mapId) => {
           sendWs({ type: 'travel', mapId });
+        }}
+      />
+
+      {activePanel === 'social' && (
+        <SocialPanel
+          self={player}
+          map={map}
+          catalog={catalog}
+          playersInMap={players}
+          social={social}
+          pmThreads={pmThreads}
+          unreadPmByPeer={unreadPmByPeer}
+          onClose={() => setActivePanel(null)}
+          onRefreshSocial={() => sendWs({ type: 'social:get' })}
+          onSendFriendRequest={(targetId) => sendWs({ type: 'friend:request', targetId })}
+          onRespondFriendRequest={(requesterId, accept) =>
+            sendWs({ type: 'friend:respond', requesterId, accept })
+          }
+          onRemoveFriend={(targetId) => sendWs({ type: 'friend:remove', targetId })}
+          onRequestPmHistory={(peerId) => sendWs({ type: 'pm:history', peerId })}
+          onSendPm={(peerId, text) => sendWs({ type: 'pm:send', peerId, text })}
+          onClearUnreadPm={(peerId) => {
+            setUnreadPmByPeer((prev) => {
+              if (!prev[peerId]) return prev;
+              const next = { ...prev };
+              delete next[peerId];
+              return next;
+            });
+          }}
+          onInviteTrade={(targetId) => sendWs({ type: 'trade:invite', targetId })}
+          onInviteDuel={(targetId) => sendWs({ type: 'duel:invite', targetId })}
+        />
+      )}
+
+      <TradeDuelOverlay
+        self={player}
+        catalog={catalog}
+        tradeInvite={tradeInvite}
+        activeTrade={activeTrade}
+        duelInvite={duelInvite}
+        activeDuel={activeDuel}
+        onRespondTradeInvite={(inviteId, accept) => {
+          setTradeInvite(null);
+          sendWs({ type: 'trade:respond', inviteId, accept });
+        }}
+        onUpdateTradeOffer={(yen, items) => {
+          sendWs({ type: 'trade:offer', yen, items });
+        }}
+        onToggleTradeLock={() => {
+          sendWs({ type: 'trade:lock' });
+        }}
+        onConfirmTrade={() => {
+          sendWs({ type: 'trade:confirm' });
+        }}
+        onCancelTrade={() => {
+          sendWs({ type: 'trade:cancel' });
+        }}
+        onRespondDuelInvite={(inviteId, accept) => {
+          setDuelInvite(null);
+          sendWs({ type: 'duel:respond', inviteId, accept });
+        }}
+        onForfeitDuel={() => {
+          sendWs({ type: 'duel:forfeit' });
         }}
       />
 

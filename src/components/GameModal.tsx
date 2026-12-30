@@ -8,7 +8,14 @@ import type {
   NpcDialogPayload,
   PrivatePlayerData,
 } from '../../shared/types.ts';
-import { GAME_QUESTS, QUEST_CHAPTERS, getActiveQuestDef, type QuestType } from '../../shared/tasks.ts';
+import {
+  GAME_QUESTS,
+  QUEST_CHAPTERS,
+  getActiveQuestDef,
+  getQuestNpcMapName,
+  getQuestNpcName,
+  type QuestType,
+} from '../../shared/tasks.ts';
 import {
   RARITY_TABLE,
   UPGRADE_AURA_TIERS,
@@ -279,6 +286,7 @@ export default function GameModal({
     shop: 'Cửa hàng vật phẩm',
     secretshop: 'Cửa hàng ẩn — Test Độ Hiếm & Hào Quang',
     upgrade: 'Lò rèn Kenshinto — Nâng cấp trang bị',
+    social: 'Người chơi & Bạn bè',
   };
 
   return (
@@ -942,6 +950,7 @@ export default function GameModal({
                     filteredQuests.map((q) => {
                       const done = player.task.completedIds.includes(q.id);
                       const active = player.task.taskId === q.id;
+                      const activeStep = active ? player.task.step : 0;
                       const count = active
                         ? Math.min(player.task.count, q.requiredCount)
                         : done
@@ -949,6 +958,8 @@ export default function GameModal({
                           : 0;
                       const pct = Math.max(0, Math.min(100, (count / Math.max(1, q.requiredCount)) * 100));
                       const badge = questTypeLabel(q.questType);
+                      const npcName = getQuestNpcName(q.npcId);
+                      const npcMapName = getQuestNpcMapName(q.npcMapId);
                       return (
                         <div
                           key={q.id}
@@ -968,13 +979,25 @@ export default function GameModal({
                             </div>
                             <span
                               className={`text-[10px] font-semibold whitespace-nowrap ${
-                                done ? 'text-[#4ade80]' : active ? 'text-[#fde047]' : 'text-[#9e876a]'
+                                done
+                                  ? 'text-[#4ade80]'
+                                  : active
+                                    ? activeStep === 0
+                                      ? 'text-[#7dd3fc]'
+                                      : activeStep === 2
+                                        ? 'text-[#4ade80]'
+                                        : 'text-[#fde047]'
+                                    : 'text-[#9e876a]'
                               }`}
                             >
                               {done
                                 ? 'Hoàn thành'
                                 : active
-                                  ? `Đang làm (${count}/${q.requiredCount})`
+                                  ? activeStep === 0
+                                    ? 'Chưa nhận NV'
+                                    : activeStep === 2
+                                      ? `Xong! Về gặp ${npcName}`
+                                      : `Đang làm (${count}/${q.requiredCount})`
                                   : q.repeatable
                                     ? 'Lặp lại sau NV chính'
                                     : 'Chưa mở'}
@@ -986,9 +1009,15 @@ export default function GameModal({
                           <p className="text-[11px] text-[#f5ead6]">
                             Mục tiêu: {q.targetLabel} ({q.requiredCount})
                           </p>
+                          <div className="text-[10px] text-[#93c5fd] bg-[#102033]/75 border border-[#38bdf8]/35 rounded px-2 py-1 flex flex-wrap items-center justify-between gap-1">
+                            <span>
+                              👤 NPC giao & trả: <strong className="text-[#e0f2fe]">{npcName}</strong>
+                            </span>
+                            <span className="text-[#bae6fd]">{npcMapName}</span>
+                          </div>
                           {q.npcAssist && (
                             <div className="text-[10px] text-[#86efac] bg-[#0f291e]/80 border border-[#22c55e]/40 rounded px-2 py-1">
-                              🎁 Trợ giúp từ NPC: <span className="font-semibold">{q.npcAssist.label}</span>
+                              🎁 Quà từ {npcName} khi trả NV: <span className="font-semibold">{q.npcAssist.label}</span>
                             </div>
                           )}
                           <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] text-[#cbb08c]">
@@ -1000,51 +1029,65 @@ export default function GameModal({
                           {(active || done) && (
                             <div className="h-1.5 rounded bg-[#18100b] border border-[#5a3f28] overflow-hidden mt-1">
                               <div
-                                className={`h-full transition-all duration-200 ${done ? 'bg-[#22c55e]' : 'bg-[#f4b942]'}`}
+                                className={`h-full transition-all duration-200 ${done || activeStep === 2 ? 'bg-[#22c55e]' : 'bg-[#f4b942]'}`}
                                 style={{ width: `${pct}%` }}
                               />
                             </div>
                           )}
-                          {q.questType === 'enroll' ? (
-                            <div className="pt-1 flex flex-wrap items-center justify-end gap-1.5">
-                              {[
-                                { id: 1, label: 'Trường Hirosaki (Kiếm/Tiêu)' },
-                                { id: 72, label: 'Trường Ookaza (Kunai/Cung)' },
-                                { id: 27, label: 'Trường Haruna (Đao/Quạt)' },
-                              ].map((sch) => (
-                                <button
-                                  key={sch.id}
-                                  type="button"
-                                  onClick={() => {
-                                    onTravel(sch.id);
-                                    onClose();
-                                  }}
-                                  className={`${
-                                    active ? 'nso-btn' : 'nso-btn-secondary'
-                                  } px-2.5 py-1 rounded text-[10px] font-bold`}
-                                >
-                                  {sch.label}
-                                </button>
-                              ))}
-                            </div>
-                          ) : (
-                            q.travelMapId !== undefined && (
-                              <div className="pt-1 flex justify-end">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    onTravel(q.travelMapId!);
-                                    onClose();
-                                  }}
-                                  className={`${
-                                    active ? 'nso-btn' : 'nso-btn-secondary'
-                                  } px-3 py-1 rounded text-[10px] font-bold`}
-                                >
-                                  {q.questType === 'talk_npc' ? 'Đi gặp NPC' : 'Tới nơi'}
-                                </button>
-                              </div>
-                            )
-                          )}
+                          <div className="pt-1 flex flex-wrap items-center justify-end gap-1.5">
+                            {(!active || activeStep !== 1) && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onTravel(q.npcMapId);
+                                  onClose();
+                                }}
+                                className={`${
+                                  active ? 'nso-btn' : 'nso-btn-secondary'
+                                } px-3 py-1 rounded text-[10px] font-bold`}
+                              >
+                                {activeStep === 2 ? `Về gặp ${npcName} nhận quà` : `Gặp ${npcName} (${npcMapName})`}
+                              </button>
+                            )}
+                            {(!active || activeStep === 1) && (
+                              q.questType === 'enroll' ? (
+                                [
+                                  { id: 1, label: 'Trường Hirosaki (Kiếm/Tiêu)' },
+                                  { id: 72, label: 'Trường Ookaza (Kunai/Cung)' },
+                                  { id: 27, label: 'Trường Haruna (Đao/Quạt)' },
+                                ].map((sch) => (
+                                  <button
+                                    key={sch.id}
+                                    type="button"
+                                    onClick={() => {
+                                      onTravel(sch.id);
+                                      onClose();
+                                    }}
+                                    className={`${
+                                      active ? 'nso-btn' : 'nso-btn-secondary'
+                                    } px-2.5 py-1 rounded text-[10px] font-bold`}
+                                  >
+                                    {sch.label}
+                                  </button>
+                                ))
+                              ) : (
+                                q.travelMapId !== undefined && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      onTravel(q.travelMapId!);
+                                      onClose();
+                                    }}
+                                    className={`${
+                                      active ? 'nso-btn' : 'nso-btn-secondary'
+                                    } px-3 py-1 rounded text-[10px] font-bold`}
+                                  >
+                                    {q.questType === 'talk_npc' ? `Gặp ${npcName}` : 'Tới nơi làm NV'}
+                                  </button>
+                                )
+                              )
+                            )}
+                          </div>
                         </div>
                       );
                     })
@@ -1067,10 +1110,12 @@ export default function GameModal({
                     onClick={() => onNpcOption(opt)}
                     className={
                       opt.action === 'quest_complete'
-                        ? 'sm:col-span-2 bg-gradient-to-r from-[#b45309] via-[#d97706] to-[#b45309] hover:brightness-110 border border-[#fde047] text-white py-2.5 px-4 rounded-lg text-xs font-bold shadow-md text-left'
-                        : opt.action === 'close'
-                          ? 'nso-btn-secondary py-2.5 px-4 rounded-lg text-xs font-semibold'
-                          : 'nso-btn py-2.5 px-4 rounded-lg text-xs font-bold'
+                        ? 'sm:col-span-2 bg-gradient-to-r from-[#15803d] via-[#b45309] to-[#d97706] hover:brightness-110 border border-[#fde047] text-white py-2.5 px-4 rounded-lg text-xs font-bold shadow-md text-left'
+                        : opt.action === 'quest_accept'
+                          ? 'sm:col-span-2 bg-gradient-to-r from-[#0369a1] via-[#1d4ed8] to-[#0284c7] hover:brightness-110 border border-[#7dd3fc] text-white py-2.5 px-4 rounded-lg text-xs font-bold shadow-md text-left'
+                          : opt.action === 'close'
+                            ? 'nso-btn-secondary py-2.5 px-4 rounded-lg text-xs font-semibold'
+                            : 'nso-btn py-2.5 px-4 rounded-lg text-xs font-bold'
                     }
                   >
                     {opt.label}

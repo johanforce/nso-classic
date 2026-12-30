@@ -1,20 +1,26 @@
 import crypto from 'node:crypto';
-import { and, desc, eq, lt } from 'drizzle-orm';
+import { and, desc, eq, inArray, lt, or } from 'drizzle-orm';
 import type {
   AccountApprovalStatus,
   AdminAccountRow,
+  FriendEntry,
+  FriendRequestEntry,
   ItemInstance,
   ItemOption,
   LeaderboardEntry,
+  PrivateChatMessage,
   PrivatePlayerData,
+  SocialStatePayload,
 } from '../shared/types.ts';
 import { db } from '../src/db/index.ts';
 import {
   accounts,
+  friendships,
   playerItems,
   players,
   playerSkills,
   playerTasks,
+  privateMessages,
   sessions,
   users,
 } from '../src/db/schema.ts';
@@ -28,7 +34,8 @@ export interface SessionInfo {
   createdAt: number;
 }
 
-const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SESSION_SLIDING_RENEW_THRESHOLD_MS = 15 * 24 * 60 * 60 * 1000;
 
 // Short debounce write-behind queue for non-critical high-frequency gameplay updates (XP, movement)
 const pendingPlayerSaves = new Map<string, { timer: NodeJS.Timeout; player: PrivatePlayerData }>();
@@ -213,7 +220,7 @@ function hydratePlayer(
     classId: pRow.classId,
     level: pRow.level,
     mapId: pRow.mapId,
-    zoneId: pRow.zoneId,
+    zoneId: 0,
     x: pRow.x,
     y: pRow.y,
     vx: 0,
@@ -260,6 +267,9 @@ function hydratePlayer(
       : { taskId: 0, step: 0, count: 0, completedIds: [] },
     savedMapId: pRow.savedMapId,
     pkKills: pRow.pkKills,
+    pkPoints: pRow.pkPoints ?? 0,
+    pkMobProgress: pRow.pkMobProgress ?? 0,
+    pkMode: false,
     mobsKilled: pRow.mobsKilled,
   };
 
@@ -298,7 +308,7 @@ async function writePlayerSnapshotTx(player: PrivatePlayerData): Promise<void> {
         maxHp: Math.round(player.maxHp),
         mp: Math.round(player.mp),
         maxMp: Math.round(player.maxMp),
-        exp: Math.max(0, Math.round(player.exp)),
+        exp: Math.round(player.exp),
         expToNext: Math.max(1, Math.round(player.expToNext)),
         yen: Math.max(0, Math.round(player.yen)),
         xu: Math.max(0, Math.round(player.xu)),
@@ -315,6 +325,8 @@ async function writePlayerSnapshotTx(player: PrivatePlayerData): Promise<void> {
         speed: Math.max(60, Math.round(player.speed)),
         hotbarJson: player.hotbar,
         pkKills: Math.max(0, Math.round(player.pkKills)),
+        pkPoints: Math.max(0, Math.min(10, Math.round(player.pkPoints ?? 0))),
+        pkMobProgress: Math.max(0, Math.min(4, Math.round(player.pkMobProgress ?? 0))),
         mobsKilled: Math.max(0, Math.round(player.mobsKilled)),
         updatedAt: new Date(),
       })
@@ -754,8 +766,13 @@ export async function loginOrCreateGoogleAccount(params: {
   }
 }
 
-export async function getSession(token: string | null | undefined): Promise<SessionInfo | null> {
-  if (!token || typeof token !== 'string') return null;
+export type SessionValidationResult =
+  | { status: 'ok'; session: SessionInfo }
+  | { status: 'invalid' }
+  | { status: 'db_error' };
+
+export async function validateSessionDetailed(token: string | null | undefined): Promise<SessionValidationResult> {
+  if (!token || typeof token !== 'string') return { status: 'invalid' };
   const tokenHash = sha256Hex(token);
 
   try {
@@ -765,6 +782,7 @@ export async function getSession(token: string | null | undefined): Promise<Sess
         accountId: sessions.accountId,
         playerId: sessions.playerId,
         createdAt: sessions.createdAt,
+        expiresAt: sessions.expiresAt,
         username: accounts.username,
         banned: accounts.banned,
         approvalStatus: accounts.approvalStatus,
@@ -775,30 +793,43 @@ export async function getSession(token: string | null | undefined): Promise<Sess
       .limit(1);
 
     const row = rows[0];
-    if (!row || row.banned || row.approvalStatus !== 'approved') return null;
+    if (!row || row.banned || row.approvalStatus !== 'approved') return { status: 'invalid' };
 
-    const now = new Date();
-    const valid = await db
-      .select({ expiresAt: sessions.expiresAt })
-      .from(sessions)
-      .where(eq(sessions.tokenHash, tokenHash))
-      .limit(1);
-    if (!valid[0] || valid[0].expiresAt <= now) {
+    const now = Date.now();
+    if (!row.expiresAt || row.expiresAt.getTime() <= now) {
       await db.delete(sessions).where(eq(sessions.tokenHash, tokenHash));
-      return null;
+      return { status: 'invalid' };
+    }
+
+    // Sliding expiration: silently extend active sessions when less than 15 days remain
+    if (row.expiresAt.getTime() - now < SESSION_SLIDING_RENEW_THRESHOLD_MS) {
+      const nextExpiry = new Date(now + SESSION_TTL_MS);
+      void db
+        .update(sessions)
+        .set({ expiresAt: nextExpiry })
+        .where(eq(sessions.tokenHash, tokenHash))
+        .catch(() => {});
     }
 
     return {
-      tokenHash: row.tokenHash,
-      accountId: row.accountId,
-      username: row.username,
-      playerId: row.playerId,
-      createdAt: row.createdAt.getTime(),
+      status: 'ok',
+      session: {
+        tokenHash: row.tokenHash,
+        accountId: row.accountId,
+        username: row.username,
+        playerId: row.playerId,
+        createdAt: row.createdAt.getTime(),
+      },
     };
   } catch (error) {
-    console.error('Database getSession failed:', error);
-    return null;
+    console.error('Database validateSessionDetailed failed:', error);
+    return { status: 'db_error' };
   }
+}
+
+export async function getSession(token: string | null | undefined): Promise<SessionInfo | null> {
+  const result = await validateSessionDetailed(token);
+  return result.status === 'ok' ? result.session : null;
 }
 
 export async function getPlayerForSession(session: SessionInfo): Promise<PrivatePlayerData | null> {
@@ -1174,5 +1205,283 @@ export async function pruneExpiredDbSessions(): Promise<void> {
     await db.delete(sessions).where(lt(sessions.expiresAt, new Date()));
   } catch {
     // ignore cleanup errors
+  }
+}
+
+export async function getSocialState(
+  playerId: string,
+  livePlayers: Map<string, PrivatePlayerData>,
+): Promise<SocialStatePayload> {
+  try {
+    const rows = await db
+      .select()
+      .from(friendships)
+      .where(or(eq(friendships.requesterId, playerId), eq(friendships.addresseeId, playerId)));
+
+    const otherIds = Array.from(
+      new Set(rows.map((r) => (r.requesterId === playerId ? r.addresseeId : r.requesterId))),
+    );
+    if (otherIds.length === 0) {
+      return { friends: [], incoming: [], outgoing: [] };
+    }
+
+    const otherRows = await db
+      .select({
+        id: players.id,
+        name: players.name,
+        classId: players.classId,
+        level: players.level,
+        gender: players.gender,
+        hair: players.hair,
+        mapId: players.mapId,
+      })
+      .from(players)
+      .where(inArray(players.id, otherIds));
+
+    const byId = new Map(otherRows.map((p) => [p.id, p]));
+    const friends: FriendEntry[] = [];
+    const incoming: FriendRequestEntry[] = [];
+    const outgoing: FriendRequestEntry[] = [];
+
+    for (const r of rows) {
+      const otherId = r.requesterId === playerId ? r.addresseeId : r.requesterId;
+      const meta = byId.get(otherId);
+      if (!meta) continue;
+      const live = livePlayers.get(otherId);
+
+      if (r.status === 'accepted') {
+        friends.push({
+          id: meta.id,
+          name: live?.name ?? meta.name,
+          classId: live?.classId ?? meta.classId,
+          level: live?.level ?? meta.level,
+          gender: live?.gender ?? meta.gender,
+          hair: live?.hair ?? meta.hair,
+          online: Boolean(live),
+          mapId: live?.mapId ?? meta.mapId,
+        });
+      } else if (r.addresseeId === playerId) {
+        incoming.push({
+          id: meta.id,
+          name: live?.name ?? meta.name,
+          classId: live?.classId ?? meta.classId,
+          level: live?.level ?? meta.level,
+          gender: live?.gender ?? meta.gender,
+          hair: live?.hair ?? meta.hair,
+          direction: 'incoming',
+        });
+      } else {
+        outgoing.push({
+          id: meta.id,
+          name: live?.name ?? meta.name,
+          classId: live?.classId ?? meta.classId,
+          level: live?.level ?? meta.level,
+          gender: live?.gender ?? meta.gender,
+          hair: live?.hair ?? meta.hair,
+          direction: 'outgoing',
+        });
+      }
+    }
+
+    friends.sort((a, b) => Number(b.online) - Number(a.online) || b.level - a.level);
+    return { friends, incoming, outgoing };
+  } catch (error) {
+    console.error('Database getSocialState failed:', error);
+    return { friends: [], incoming: [], outgoing: [] };
+  }
+}
+
+export async function areFriends(playerA: string, playerB: string): Promise<boolean> {
+  if (!playerA || !playerB || playerA === playerB) return false;
+  try {
+    const rows = await db
+      .select({ id: friendships.id })
+      .from(friendships)
+      .where(
+        and(
+          eq(friendships.status, 'accepted'),
+          or(
+            and(eq(friendships.requesterId, playerA), eq(friendships.addresseeId, playerB)),
+            and(eq(friendships.requesterId, playerB), eq(friendships.addresseeId, playerA)),
+          ),
+        ),
+      )
+      .limit(1);
+    return Boolean(rows[0]);
+  } catch (error) {
+    console.error('Database areFriends failed:', error);
+    return false;
+  }
+}
+
+export async function sendFriendRequest(
+  fromId: string,
+  toId: string,
+): Promise<{ ok: true; autoAccepted: boolean } | { ok: false; message: string }> {
+  if (!fromId || !toId || fromId === toId) {
+    return { ok: false, message: 'Không thể tự kết bạn với chính mình.' };
+  }
+  try {
+    const existing = await db
+      .select()
+      .from(friendships)
+      .where(
+        or(
+          and(eq(friendships.requesterId, fromId), eq(friendships.addresseeId, toId)),
+          and(eq(friendships.requesterId, toId), eq(friendships.addresseeId, fromId)),
+        ),
+      )
+      .limit(1);
+
+    if (existing[0]) {
+      if (existing[0].status === 'accepted') {
+        return { ok: false, message: 'Hai bạn đã là bạn bè.' };
+      }
+      if (existing[0].requesterId === toId) {
+        await db
+          .update(friendships)
+          .set({ status: 'accepted', updatedAt: new Date() })
+          .where(eq(friendships.id, existing[0].id));
+        return { ok: true, autoAccepted: true };
+      }
+      return { ok: false, message: 'Bạn đã gửi lời mời kết bạn rồi.' };
+    }
+
+    await db.insert(friendships).values({
+      requesterId: fromId,
+      addresseeId: toId,
+      status: 'pending',
+    });
+    return { ok: true, autoAccepted: false };
+  } catch (error) {
+    console.error('Database sendFriendRequest failed:', error);
+    return { ok: false, message: 'Không thể gửi lời mời kết bạn lúc này.' };
+  }
+}
+
+export async function respondFriendRequest(
+  addresseeId: string,
+  requesterId: string,
+  accept: boolean,
+): Promise<{ ok: boolean; message?: string }> {
+  try {
+    const rows = await db
+      .select()
+      .from(friendships)
+      .where(
+        and(
+          eq(friendships.requesterId, requesterId),
+          eq(friendships.addresseeId, addresseeId),
+          eq(friendships.status, 'pending'),
+        ),
+      )
+      .limit(1);
+    if (!rows[0]) {
+      return { ok: false, message: 'Không tìm thấy lời mời kết bạn.' };
+    }
+    if (accept) {
+      await db
+        .update(friendships)
+        .set({ status: 'accepted', updatedAt: new Date() })
+        .where(eq(friendships.id, rows[0].id));
+    } else {
+      await db.delete(friendships).where(eq(friendships.id, rows[0].id));
+    }
+    return { ok: true };
+  } catch (error) {
+    console.error('Database respondFriendRequest failed:', error);
+    return { ok: false, message: 'Không thể xử lý lời mời kết bạn.' };
+  }
+}
+
+export async function removeFriendship(playerA: string, playerB: string): Promise<boolean> {
+  try {
+    await db
+      .delete(friendships)
+      .where(
+        or(
+          and(eq(friendships.requesterId, playerA), eq(friendships.addresseeId, playerB)),
+          and(eq(friendships.requesterId, playerB), eq(friendships.addresseeId, playerA)),
+        ),
+      );
+    return true;
+  } catch (error) {
+    console.error('Database removeFriendship failed:', error);
+    return false;
+  }
+}
+
+export async function savePrivateMessage(
+  senderId: string,
+  receiverId: string,
+  senderName: string,
+  text: string,
+): Promise<PrivateChatMessage> {
+  const clean = text.trim().slice(0, 180);
+  try {
+    const [row] = await db
+      .insert(privateMessages)
+      .values({ senderId, receiverId, text: clean })
+      .returning({ id: privateMessages.id, createdAt: privateMessages.createdAt });
+    return {
+      id: `pm_${row.id}`,
+      senderId,
+      receiverId,
+      senderName,
+      text: clean,
+      timestamp: row.createdAt.getTime(),
+    };
+  } catch (error) {
+    console.error('Database savePrivateMessage failed:', error);
+    return {
+      id: `pm_tmp_${Date.now()}`,
+      senderId,
+      receiverId,
+      senderName,
+      text: clean,
+      timestamp: Date.now(),
+    };
+  }
+}
+
+export async function getPrivateChatHistory(
+  playerA: string,
+  playerB: string,
+  limit = 50,
+): Promise<PrivateChatMessage[]> {
+  try {
+    const rows = await db
+      .select({
+        id: privateMessages.id,
+        senderId: privateMessages.senderId,
+        receiverId: privateMessages.receiverId,
+        text: privateMessages.text,
+        createdAt: privateMessages.createdAt,
+        senderName: players.name,
+      })
+      .from(privateMessages)
+      .innerJoin(players, eq(privateMessages.senderId, players.id))
+      .where(
+        or(
+          and(eq(privateMessages.senderId, playerA), eq(privateMessages.receiverId, playerB)),
+          and(eq(privateMessages.senderId, playerB), eq(privateMessages.receiverId, playerA)),
+        ),
+      )
+      .orderBy(desc(privateMessages.id))
+      .limit(limit);
+
+    return rows
+      .reverse()
+      .map((r) => ({
+        id: `pm_${r.id}`,
+        senderId: r.senderId,
+        receiverId: r.receiverId,
+        senderName: r.senderName,
+        text: r.text,
+        timestamp: r.createdAt.getTime(),
+      }));
+  } catch (error) {
+    console.error('Database getPrivateChatHistory failed:', error);
+    return [];
   }
 }

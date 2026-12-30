@@ -1,6 +1,11 @@
 import { useEffect, useRef, useState } from 'react';
 import { ArrowUp, MessageCircle, PackageOpen, Plus, Swords } from 'lucide-react';
-import type { GameCatalog, PrivatePlayerData } from '../../shared/types.ts';
+import {
+  getSkillCooldownMs,
+  getSkillManaCost,
+  type GameCatalog,
+  type PrivatePlayerData,
+} from '../../shared/types.ts';
 import { getIconUrl } from '../game/assets.ts';
 
 interface MobileCombatPadProps {
@@ -56,6 +61,10 @@ export default function MobileCombatPad({
   }, [hasActiveCooldown]);
 
   useEffect(() => {
+    setNow(Date.now());
+  }, [cooldowns]);
+
+  useEffect(() => {
     return () => {
       if (holdTimerRef.current !== null) {
         window.clearInterval(holdTimerRef.current);
@@ -90,10 +99,9 @@ export default function MobileCombatPad({
   const getSkillCooldownInfo = (stid: number) => {
     const skTpl = catalog.skills[String(stid)];
     const skState = player.skills.find((s) => s.templateId === stid);
-    const lvlIdx = Math.max(0, Math.min(((skState?.point ?? 1) - 1), (skTpl?.levels.length ?? 1) - 1));
-    const lvlData = skTpl?.levels[lvlIdx];
-    const totalCd = Math.max(320, lvlData?.coolDown ?? 450);
-    const manaCost = stid === 0 ? 0 : Math.max(4, lvlData?.manaUse ?? 10);
+    const point = skState?.point ?? 1;
+    const totalCd = getSkillCooldownMs(skTpl, point);
+    const manaCost = getSkillManaCost(stid, skTpl, point);
     const until = cooldowns[stid] ?? 0;
     const remaining = Math.max(0, until - now);
     const pct = remaining > 0 ? Math.min(1, remaining / totalCd) : 0;
@@ -104,6 +112,9 @@ export default function MobileCombatPad({
       notEnoughMana: player.mp < manaCost,
     };
   };
+
+  const formatCd = (ms: number) => (ms >= 10000 ? `${Math.ceil(ms / 1000)}s` : `${(ms / 1000).toFixed(1)}`);
+  const primaryCdInfo = getSkillCooldownInfo(primarySkillId);
 
   return (
     <div
@@ -244,7 +255,7 @@ export default function MobileCombatPad({
                 }}
               >
                 <span className="text-[10px] font-num font-bold text-[#fde68a] drop-shadow">
-                  {(info.remaining / 1000).toFixed(1)}
+                  {formatCd(info.remaining)}
                 </span>
               </div>
             )}
@@ -263,9 +274,9 @@ export default function MobileCombatPad({
         onPointerUp={stopHoldAttack}
         onPointerCancel={stopHoldAttack}
         onPointerLeave={stopHoldAttack}
-        className={`absolute right-1 bottom-1 w-[72px] h-[72px] rounded-full nso-btn flex flex-col items-center justify-center shadow-[0_6px_18px_rgba(0,0,0,0.6)] transition-transform ${
+        className={`absolute right-1 bottom-1 w-[72px] h-[72px] rounded-full nso-btn overflow-hidden flex flex-col items-center justify-center shadow-[0_6px_18px_rgba(0,0,0,0.6)] transition-transform ${
           holdingAttack ? 'scale-90 brightness-110' : 'active:scale-95'
-        }`}
+        } ${primaryCdInfo.notEnoughMana ? 'opacity-65' : ''}`}
         title="Giữ để đánh liên tục"
         aria-label="Tấn công"
       >
@@ -275,6 +286,18 @@ export default function MobileCombatPad({
           <Swords className="w-8 h-8 text-[#fff6e5]" />
         )}
         <span className="text-[9px] font-bold text-[#fff6e5]/90 leading-none mt-0.5">Đánh</span>
+        {primaryCdInfo.remaining > 0 && (
+          <div
+            className="absolute inset-0 flex items-center justify-center"
+            style={{
+              background: `conic-gradient(rgba(10, 8, 6, 0.72) ${Math.round(primaryCdInfo.pct * 360)}deg, transparent 0deg)`,
+            }}
+          >
+            <span className="text-xs font-num font-bold text-[#fde68a] drop-shadow">
+              {formatCd(primaryCdInfo.remaining)}
+            </span>
+          </div>
+        )}
       </button>
     </div>
   );

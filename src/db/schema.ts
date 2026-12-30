@@ -78,6 +78,8 @@ export const players = pgTable('players', {
   speed: integer('speed').notNull().default(170),
   hotbarJson: jsonb('hotbar_json').$type<Array<number | null>>().notNull().default([0, null, null, null, null]),
   pkKills: integer('pk_kills').notNull().default(0),
+  pkPoints: integer('pk_points').notNull().default(0),
+  pkMobProgress: integer('pk_mob_progress').notNull().default(0),
   mobsKilled: integer('mobs_killed').notNull().default(0),
   updatedAt: timestamp('updated_at').defaultNow().notNull(),
 });
@@ -156,5 +158,34 @@ export const adminAuditLogs = pgTable('admin_audit_logs', {
   targetPlayerId: text('target_player_id'),
   targetName: text('target_name'),
   detailsJson: jsonb('details_json').$type<Record<string, unknown>>().notNull().default({}),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+});
+
+export const friendships = pgTable(
+  'friendships',
+  {
+    id: serial('id').primaryKey(),
+    requesterId: text('requester_id')
+      .notNull()
+      .references(() => players.id, { onDelete: 'cascade' }),
+    addresseeId: text('addressee_id')
+      .notNull()
+      .references(() => players.id, { onDelete: 'cascade' }),
+    status: text('status').notNull().default('pending'), // 'pending' | 'accepted'
+    createdAt: timestamp('created_at').defaultNow().notNull(),
+    updatedAt: timestamp('updated_at').defaultNow().notNull(),
+  },
+  (table) => [uniqueIndex('friendships_pair_idx').on(table.requesterId, table.addresseeId)],
+);
+
+export const privateMessages = pgTable('private_messages', {
+  id: serial('id').primaryKey(),
+  senderId: text('sender_id')
+    .notNull()
+    .references(() => players.id, { onDelete: 'cascade' }),
+  receiverId: text('receiver_id')
+    .notNull()
+    .references(() => players.id, { onDelete: 'cascade' }),
+  text: text('text').notNull(),
   createdAt: timestamp('created_at').defaultNow().notNull(),
 });

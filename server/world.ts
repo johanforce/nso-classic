@@ -4,10 +4,14 @@ import path from 'node:path';
 import type { WebSocket } from 'ws';
 import {
   TILE_FLAGS,
+  getSkillCooldownMs,
+  getSkillLevelData,
+  getSkillManaCost,
   type ActiveEffect,
   type ChatMessage,
   type FloatingFxEvent,
   type ItemDropState,
+  type ItemInstance,
   type MapTemplate,
   type MobRuntimeState,
   type NpcDialogPayload,
@@ -15,8 +19,17 @@ import {
   type PrivatePlayerData,
   type PublicPlayerState,
   type ServerWsMessage,
+  type TradePartyState,
 } from '../shared/types.ts';
-import { doesMobMatchQuest, getActiveQuestDef, type QuestDef } from '../shared/tasks.ts';
+import {
+  doesMobMatchQuest,
+  getActiveQuestDef,
+  getQuestNpcMapName,
+  getQuestNpcName,
+  isQuestNpcMatch,
+  type QuestDef,
+  type QuestType,
+} from '../shared/tasks.ts';
 import { getRarityMeta, isEquippableItemType, rollEquipmentRarity } from '../shared/rarity.ts';
 import {
   CLASS_SWITCH_SCROLL_ID,
@@ -42,10 +55,25 @@ import {
   isWallBlockingMove,
   recomputePlayerStats,
 } from './gameData.ts';
-import { getTopPlayers, persistPlayerSnapshot } from './accounts.ts';
+import {
+  areFriends,
+  getPrivateChatHistory,
+  getSocialState,
+  getTopPlayers,
+  persistPlayerSnapshot,
+  removeFriendship,
+  respondFriendRequest,
+  savePrivateMessage,
+  sendFriendRequest,
+} from './accounts.ts';
 
-const ZONES_PER_MAP = 5;
+const ZONES_PER_MAP = 1;
 const TICK_MS = 100; // 10Hz server authority loop (fast, crisp, low CPU)
+const SAFE_MAP_IDS = new Set([1, 10, 22, 27, 72]); // Schools & Villages
+const MAX_PK_POINTS = 10;
+const MOBS_PER_PK_DECAY = 5;
+const DUEL_STAKE_YEN = 5000;
+const MAX_BAG_SLOTS = 42;
 
 interface ClientConn {
   ws: WebSocket;
@@ -57,6 +85,7 @@ interface ClientConn {
   lastWaypointAt: number;
   lastChatAt: number;
   deadUntil: number;
+  lastNpcId?: number;
 }
 
 // Persisted timed consumable effects (30-min / 3-day food buffs survive refreshes & restarts)
@@ -254,9 +283,300 @@ function toPublicPlayer(p: PrivatePlayerData): PublicPlayerState {
     petTemplateId: p.petTemplateId ?? null,
     buffActiveUntil: p.buffActiveUntil,
     bossAura: p.bossAura ?? null,
+    pkMode: Boolean(p.pkMode),
+    pkPoints: p.pkPoints ?? 0,
     lastSkillId: p.lastSkillId,
     lastAttackAt: p.lastAttackAt,
   };
+}
+
+interface InternalTradeOffer {
+  playerId: string;
+  yen: number;
+  items: Array<{ uid: string; quantity: number }>;
+  locked: boolean;
+  confirmed: boolean;
+}
+
+interface InternalTradeSession {
+  tradeId: string;
+  a: InternalTradeOffer;
+  b: InternalTradeOffer;
+  mapId: number;
+}
+
+interface InternalInvite {
+  inviteId: string;
+  fromId: string;
+  toId: string;
+  createdAt: number;
+}
+
+interface InternalDuelSession {
+  duelId: string;
+  aId: string;
+  bId: string;
+  mapId: number;
+  stakeYen: number;
+  startedAt: number;
+}
+
+const tradeInvites = new Map<string, InternalInvite>(); // key = inviteId
+const activeTrades = new Map<string, InternalTradeSession>(); // key = tradeId
+const playerTradeMap = new Map<string, string>(); // key = playerId -> tradeId
+
+const duelInvites = new Map<string, InternalInvite>(); // key = inviteId
+const activeDuels = new Map<string, InternalDuelSession>(); // key = duelId
+const playerDuelMap = new Map<string, string>(); // key = playerId -> duelId
+
+function getLivePlayersSnapshotMap(): Map<string, PrivatePlayerData> {
+  const out = new Map<string, PrivatePlayerData>();
+  for (const [id, conn] of allClients.entries()) {
+    out.set(id, conn.player);
+  }
+  return out;
+}
+
+async function pushSocialState(playerId: string): Promise<void> {
+  const conn = allClients.get(playerId);
+  if (!conn) return;
+  const social = await getSocialState(playerId, getLivePlayersSnapshotMap());
+  send(conn.ws, { type: 'social:state', social });
+}
+
+function buildTradePartyView(conn: ClientConn, offer: InternalTradeOffer): TradePartyState {
+  const items: ItemInstance[] = [];
+  for (const entry of offer.items) {
+    const inst = conn.player.bag.find((i) => i.uid === entry.uid);
+    if (!inst) continue;
+    const safeQty = Math.max(1, Math.min(inst.quantity, Math.floor(entry.quantity)));
+    items.push({ ...inst, quantity: safeQty });
+  }
+  return {
+    playerId: conn.player.id,
+    name: conn.player.name,
+    yen: Math.max(0, Math.min(conn.player.yen, Math.floor(offer.yen))),
+    items,
+    locked: offer.locked,
+    confirmed: offer.confirmed,
+  };
+}
+
+function syncTradeSession(trade: InternalTradeSession): void {
+  const connA = allClients.get(trade.a.playerId);
+  const connB = allClients.get(trade.b.playerId);
+  if (!connA || !connB) {
+    closeTradeForPlayer(trade.a.playerId, 'Một bên đã rời khỏi máy chủ.');
+    return;
+  }
+  const viewA = buildTradePartyView(connA, trade.a);
+  const viewB = buildTradePartyView(connB, trade.b);
+  send(connA.ws, { type: 'trade:state', trade: { tradeId: trade.tradeId, self: viewA, partner: viewB } });
+  send(connB.ws, { type: 'trade:state', trade: { tradeId: trade.tradeId, self: viewB, partner: viewA } });
+}
+
+function closeTradeForPlayer(playerId: string, reason: string): void {
+  const tradeId = playerTradeMap.get(playerId);
+  if (!tradeId) return;
+  const trade = activeTrades.get(tradeId);
+  activeTrades.delete(tradeId);
+  if (!trade) {
+    playerTradeMap.delete(playerId);
+    return;
+  }
+  playerTradeMap.delete(trade.a.playerId);
+  playerTradeMap.delete(trade.b.playerId);
+  const connA = allClients.get(trade.a.playerId);
+  const connB = allClients.get(trade.b.playerId);
+  if (connA) send(connA.ws, { type: 'trade:closed', reason });
+  if (connB) send(connB.ws, { type: 'trade:closed', reason });
+}
+
+function getDuelOpponentId(playerId: string): string | null {
+  const duelId = playerDuelMap.get(playerId);
+  if (!duelId) return null;
+  const duel = activeDuels.get(duelId);
+  if (!duel) return null;
+  return duel.aId === playerId ? duel.bId : duel.bId === playerId ? duel.aId : null;
+}
+
+function endDuel(duelId: string, winnerId: string, loserId: string, reason?: string, respawnLoser = true): void {
+  const duel = activeDuels.get(duelId);
+  if (!duel) return;
+  activeDuels.delete(duelId);
+  playerDuelMap.delete(duel.aId);
+  playerDuelMap.delete(duel.bId);
+
+  const winConn = allClients.get(winnerId);
+  const loseConn = allClients.get(loserId);
+  const stake = duel.stakeYen;
+
+  let transferred = stake;
+  if (loseConn) {
+    transferred = Math.min(stake, Math.max(0, loseConn.player.yen));
+    loseConn.player.yen = Math.max(0, loseConn.player.yen - transferred);
+    if (respawnLoser) {
+      loseConn.player.hp = loseConn.player.maxHp;
+      loseConn.player.mp = loseConn.player.maxMp;
+      loseConn.player.state = 'stand';
+      joinZone(loseConn, loseConn.player.savedMapId || 22, 0);
+    } else {
+      loseConn.player.hp = Math.max(1, Math.round(loseConn.player.maxHp * 0.5));
+      loseConn.player.mp = Math.max(1, Math.round(loseConn.player.maxMp * 0.5));
+      loseConn.player.state = 'stand';
+      send(loseConn.ws, { type: 'player:self', player: loseConn.player });
+      const loseZone = zones.get(zoneKey(loseConn.player.mapId, loseConn.player.zoneId));
+      if (loseZone) broadcastZone(loseZone, { type: 'player:publicUpdate', player: toPublicPlayer(loseConn.player) });
+    }
+    send(loseConn.ws, {
+      type: 'duel:ended',
+      won: false,
+      opponentName: winConn?.player.name ?? 'Đối thủ',
+      yenDelta: -transferred,
+    });
+    send(loseConn.ws, {
+      type: 'toast',
+      tone: 'warn',
+      text: reason
+        ? `${reason}${respawnLoser ? ' Đã đưa về điểm hồi sinh.' : ''}`
+        : `Bạn thua tỷ thí trước ${winConn?.player.name ?? 'đối thủ'} (-${transferred.toLocaleString('vi-VN')} Yên)${respawnLoser ? ' và đã về điểm hồi sinh.' : '.'}`,
+    });
+    void persistPlayerSnapshot(loseConn.player, true);
+  }
+
+  if (winConn) {
+    winConn.player.yen += transferred;
+    send(winConn.ws, { type: 'player:self', player: winConn.player });
+    send(winConn.ws, {
+      type: 'duel:ended',
+      won: true,
+      opponentName: loseConn?.player.name ?? 'Đối thủ',
+      yenDelta: transferred,
+    });
+    send(winConn.ws, {
+      type: 'toast',
+      tone: 'success',
+      text: `Chúc mừng! Bạn thắng tỷ thí trước ${loseConn?.player.name ?? 'đối thủ'} (+${transferred.toLocaleString('vi-VN')} Yên).`,
+    });
+    const winZone = zones.get(zoneKey(winConn.player.mapId, winConn.player.zoneId));
+    if (winZone) {
+      broadcastZone(winZone, { type: 'player:publicUpdate', player: toPublicPlayer(winConn.player) });
+      broadcastZone(winZone, {
+        type: 'chat',
+        msg: {
+          id: `duel_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+          channel: 'system',
+          senderId: 'system',
+          senderName: 'Tỷ thí',
+          text: `⚔️ ${winConn.player.name} đã thắng tỷ thí trước ${loseConn?.player.name ?? 'đối thủ'} (+${transferred.toLocaleString('vi-VN')} Yên)!`,
+          timestamp: Date.now(),
+        },
+      });
+    }
+    void persistPlayerSnapshot(winConn.player, true);
+  }
+}
+
+function finalizeTradeSwap(trade: InternalTradeSession): void {
+  const connA = allClients.get(trade.a.playerId);
+  const connB = allClients.get(trade.b.playerId);
+  if (!connA || !connB) {
+    closeTradeForPlayer(trade.a.playerId, 'Một bên đã mất kết nối.');
+    return;
+  }
+  const pA = connA.player;
+  const pB = connB.player;
+  if (pA.mapId !== pB.mapId || pA.hp <= 0 || pB.hp <= 0) {
+    closeTradeForPlayer(pA.id, 'Hai người phải cùng bản đồ và còn sống để giao dịch.');
+    return;
+  }
+
+  const yenA = Math.max(0, Math.floor(trade.a.yen));
+  const yenB = Math.max(0, Math.floor(trade.b.yen));
+  if (yenA > pA.yen || yenB > pB.yen) {
+    closeTradeForPlayer(pA.id, 'Một bên không đủ Yên để hoàn tất giao dịch.');
+    return;
+  }
+
+  // Validate all offered items still exist with sufficient quantity
+  const resolvedA: Array<{ inst: ItemInstance; qty: number }> = [];
+  for (const off of trade.a.items) {
+    const inst = pA.bag.find((i) => i.uid === off.uid);
+    const qty = Math.max(1, Math.floor(off.quantity));
+    if (!inst || inst.quantity < qty) {
+      closeTradeForPlayer(pA.id, 'Vật phẩm giao dịch đã thay đổi, giao dịch bị hủy.');
+      return;
+    }
+    resolvedA.push({ inst, qty });
+  }
+  const resolvedB: Array<{ inst: ItemInstance; qty: number }> = [];
+  for (const off of trade.b.items) {
+    const inst = pB.bag.find((i) => i.uid === off.uid);
+    const qty = Math.max(1, Math.floor(off.quantity));
+    if (!inst || inst.quantity < qty) {
+      closeTradeForPlayer(pA.id, 'Vật phẩm giao dịch đã thay đổi, giao dịch bị hủy.');
+      return;
+    }
+    resolvedB.push({ inst, qty });
+  }
+
+  // Rough bag slot check after swap
+  const removedFullA = resolvedA.filter((r) => r.qty === r.inst.quantity).length;
+  const removedFullB = resolvedB.filter((r) => r.qty === r.inst.quantity).length;
+  if (pA.bag.length - removedFullA + resolvedB.length > MAX_BAG_SLOTS) {
+    closeTradeForPlayer(pA.id, `${pA.name} không đủ ô trống hành trang!`);
+    return;
+  }
+  if (pB.bag.length - removedFullB + resolvedA.length > MAX_BAG_SLOTS) {
+    closeTradeForPlayer(pA.id, `${pB.name} không đủ ô trống hành trang!`);
+    return;
+  }
+
+  // Execute atomic swap in memory, then immediately persist both players
+  const takeItems = (bag: ItemInstance[], list: Array<{ inst: ItemInstance; qty: number }>): ItemInstance[] => {
+    const moved: ItemInstance[] = [];
+    for (const r of list) {
+      const idx = bag.findIndex((i) => i.uid === r.inst.uid);
+      if (idx === -1) continue;
+      const cur = bag[idx];
+      if (r.qty >= cur.quantity) {
+        bag.splice(idx, 1);
+        moved.push({
+          ...cur,
+          uid: `it_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+        });
+      } else {
+        cur.quantity -= r.qty;
+        moved.push({
+          ...cur,
+          uid: `it_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`,
+          quantity: r.qty,
+        });
+      }
+    }
+    return moved;
+  };
+
+  const toB = takeItems(pA.bag, resolvedA);
+  const toA = takeItems(pB.bag, resolvedB);
+  for (const item of toA) pA.bag.push(item);
+  for (const item of toB) pB.bag.push(item);
+
+  pA.yen = pA.yen - yenA + yenB;
+  pB.yen = pB.yen - yenB + yenA;
+
+  activeTrades.delete(trade.tradeId);
+  playerTradeMap.delete(pA.id);
+  playerTradeMap.delete(pB.id);
+
+  send(connA.ws, { type: 'player:self', player: pA });
+  send(connB.ws, { type: 'player:self', player: pB });
+  send(connA.ws, { type: 'trade:closed', reason: 'Giao dịch thành công!' });
+  send(connB.ws, { type: 'trade:closed', reason: 'Giao dịch thành công!' });
+  send(connA.ws, { type: 'toast', tone: 'success', text: `Giao dịch với ${pB.name} thành công!` });
+  send(connB.ws, { type: 'toast', tone: 'success', text: `Giao dịch với ${pA.name} thành công!` });
+  void persistPlayerSnapshot(pA, true);
+  void persistPlayerSnapshot(pB, true);
 }
 
 function send(ws: WebSocket, msg: ServerWsMessage): void {
@@ -367,6 +687,20 @@ function getZoneCounts(mapId: number): number[] {
   return counts;
 }
 
+function broadcastMapZoneCounts(mapId: number): void {
+  const counts = getZoneCounts(mapId);
+  const payload = JSON.stringify({ type: 'zone:counts', mapId, zoneCounts: counts } satisfies ServerWsMessage);
+  for (let i = 0; i < ZONES_PER_MAP; i++) {
+    const z = zones.get(zoneKey(mapId, i));
+    if (!z) continue;
+    for (const conn of z.players.values()) {
+      if (conn.ws.readyState === 1) {
+        conn.ws.send(payload);
+      }
+    }
+  }
+}
+
 function emitFx(zone: ZoneState, fx: Omit<FloatingFxEvent, 'id' | 'timestamp'>): void {
   broadcastZone(zone, {
     type: 'fx',
@@ -435,20 +769,52 @@ function gainExp(conn: ClientConn, zone: ZoneState, amount: number): void {
       text: `Chúc mừng! Bạn đã đạt cấp ${p.level} (+5 Tiềm năng, +1 Kỹ năng).`,
     });
     broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
-    checkAutoQuestCompletion(conn);
+    promoteQuestIfObjectiveMet(conn, true);
   }
   send(conn.ws, { type: 'player:self', player: p });
   persistPlayerSnapshot(p);
 }
 
+function isQuestObjectiveMet(p: PrivatePlayerData, q: QuestDef): boolean {
+  const qt = q.questType ?? 'mob';
+  if (qt === 'talk_npc') return true;
+  if (qt === 'enroll') return p.classId !== 0;
+  if (qt === 'level') return q.requiredLevel !== undefined && p.level >= q.requiredLevel;
+  if (qt === 'visit_map') return q.targetMapId !== undefined && p.mapId === q.targetMapId;
+  return p.task.count >= q.requiredCount;
+}
+
+function promoteQuestIfObjectiveMet(conn: ClientConn, notify = true): boolean {
+  const p = conn.player;
+  if (p.task.step !== 1) return false;
+  const q = getActiveQuestDef(p.task.taskId);
+  if (!isQuestObjectiveMet(p, q)) return false;
+
+  p.task.step = 2;
+  p.task.count = q.requiredCount;
+  if (notify) {
+    const npcName = getQuestNpcName(q.npcId);
+    const mapName = getQuestNpcMapName(q.npcMapId);
+    send(conn.ws, {
+      type: 'toast',
+      tone: 'success',
+      text: `✅ Xong mục tiêu [${q.name}]! Quay về gặp ${npcName} (${mapName}) để trả nhiệm vụ & nhận quà.`,
+    });
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+  }
+  return true;
+}
+
 function advanceTaskOnMobKill(conn: ClientConn, mobTemplateId: number, mobLevel: number): void {
   const p = conn.player;
+  if (p.task.step !== 1) return;
   const quest = getActiveQuestDef(p.task.taskId);
   if (!doesMobMatchQuest(quest, mobTemplateId, mobLevel)) return;
 
-  p.task.count += 1;
+  p.task.count = Math.min(quest.requiredCount, p.task.count + 1);
   if (p.task.count >= quest.requiredCount) {
-    completeCurrentTask(conn, quest.rewardYen, quest.rewardExp);
+    promoteQuestIfObjectiveMet(conn, true);
   } else {
     send(conn.ws, {
       type: 'toast',
@@ -460,19 +826,39 @@ function advanceTaskOnMobKill(conn: ClientConn, mobTemplateId: number, mobLevel:
   }
 }
 
+function advanceTaskOnAction(conn: ClientConn, expectedType: QuestType): void {
+  const p = conn.player;
+  if (p.task.step !== 1) return;
+  const q = getActiveQuestDef(p.task.taskId);
+  if (q.questType !== expectedType) return;
+  p.task.count = Math.min(q.requiredCount, p.task.count + 1);
+  if (!promoteQuestIfObjectiveMet(conn, true)) {
+    send(conn.ws, {
+      type: 'toast',
+      tone: 'info',
+      text: `${q.name}: ${p.task.count}/${q.requiredCount}`,
+    });
+    send(conn.ws, { type: 'player:self', player: p });
+    persistPlayerSnapshot(p);
+  }
+}
+
 function completeCurrentTask(conn: ClientConn, rewardYen: number, rewardExp: number): void {
   const p = conn.player;
-  if (!p.task.completedIds.includes(p.task.taskId)) {
-    p.task.completedIds.push(p.task.taskId);
+  const finishedId = p.task.taskId;
+  if (!p.task.completedIds.includes(finishedId)) {
+    p.task.completedIds.push(finishedId);
   }
   p.yen += rewardYen;
   p.task.taskId += 1;
   p.task.step = 0;
   p.task.count = 0;
+  const nextQ = getActiveQuestDef(p.task.taskId);
+  const nextLabel = nextQ.repeatable ? 'Tuần tra' : `NV #${nextQ.id + 1}`;
   send(conn.ws, {
     type: 'toast',
     tone: 'success',
-    text: `Hoàn thành nhiệm vụ! Nhận ${rewardYen.toLocaleString('vi-VN')} Yên & ${rewardExp.toLocaleString('vi-VN')} EXP.`,
+    text: `Hoàn thành nhiệm vụ! Nhận ${rewardYen.toLocaleString('vi-VN')} Yên & ${rewardExp.toLocaleString('vi-VN')} EXP. Gặp ${getQuestNpcName(nextQ.npcId)} (${getQuestNpcMapName(nextQ.npcMapId)}) để nhận ${nextLabel}.`,
   });
   const zone = zones.get(zoneKey(p.mapId, p.zoneId));
   if (zone) {
@@ -480,27 +866,6 @@ function completeCurrentTask(conn: ClientConn, rewardYen: number, rewardExp: num
   } else {
     send(conn.ws, { type: 'player:self', player: p });
     persistPlayerSnapshot(p);
-  }
-  checkAutoQuestCompletion(conn);
-}
-
-let autoQuestDepth = 0;
-function checkAutoQuestCompletion(conn: ClientConn): void {
-  if (autoQuestDepth >= 12) return;
-  const p = conn.player;
-  const q = getActiveQuestDef(p.task.taskId);
-  const qt = q.questType ?? 'mob';
-  let met = false;
-  if (qt === 'enroll' && p.classId !== 0) met = true;
-  else if (qt === 'level' && q.requiredLevel !== undefined && p.level >= q.requiredLevel) met = true;
-  else if (qt === 'visit_map' && q.targetMapId !== undefined && p.mapId === q.targetMapId) met = true;
-
-  if (!met) return;
-  autoQuestDepth += 1;
-  try {
-    completeCurrentTask(conn, q.rewardYen, q.rewardExp);
-  } finally {
-    autoQuestDepth -= 1;
   }
 }
 
@@ -565,14 +930,30 @@ function grantNpcQuestAssist(conn: ClientConn, zone: ZoneState, q: QuestDef): vo
 
 function joinZone(conn: ClientConn, mapId: number, zoneId: number, spawnX?: number, spawnY?: number): void {
   const oldZone = zones.get(zoneKey(conn.player.mapId, conn.player.zoneId));
+  let leftOldMapId: number | null = null;
   if (oldZone && oldZone.players.has(conn.player.id)) {
     oldZone.players.delete(conn.player.id);
     broadcastZone(oldZone, { type: 'player:leave', playerId: conn.player.id });
+    leftOldMapId = oldZone.mapId;
   }
 
-  const targetZone = getOrCreateZone(mapId, zoneId) ?? getOrCreateZone(22, 0)!;
+  const targetZone = getOrCreateZone(mapId, 0) ?? getOrCreateZone(22, 0)!;
+  const changedMap = conn.player.mapId !== targetZone.mapId;
   conn.player.mapId = targetZone.mapId;
-  conn.player.zoneId = targetZone.zoneId;
+  conn.player.zoneId = 0;
+
+  if (changedMap) {
+    closeTradeForPlayer(conn.player.id, 'Giao dịch bị hủy do một bên chuyển bản đồ.');
+    const duelId = playerDuelMap.get(conn.player.id);
+    if (duelId) {
+      const oppId = getDuelOpponentId(conn.player.id);
+      if (oppId) endDuel(duelId, oppId, conn.player.id, `${conn.player.name} đã rời bản đồ và thua tỷ thí.`, false);
+    }
+    if (conn.player.pkMode && SAFE_MAP_IDS.has(targetZone.mapId)) {
+      conn.player.pkMode = false;
+      send(conn.ws, { type: 'toast', tone: 'info', text: 'Đã tự động tắt Đồ sát khi vào khu vực an toàn.' });
+    }
+  }
 
   const px = spawnX !== undefined ? Math.max(24, Math.min(targetZone.map.tmw * 24 - 24, spawnX)) : targetZone.map.spawnX;
   const py = spawnY !== undefined ? Math.max(24, Math.min(targetZone.map.tmh * 24 - 24, spawnY)) : targetZone.map.spawnY;
@@ -594,16 +975,26 @@ function joinZone(conn: ClientConn, mapId: number, zoneId: number, spawnX?: numb
     drops: Array.from(targetZone.drops.values()),
     self: conn.player,
   });
-  checkAutoQuestCompletion(conn);
+  promoteQuestIfObjectiveMet(conn, true);
 
   broadcastZone(targetZone, { type: 'player:join', player: toPublicPlayer(conn.player) }, conn.player.id);
+  broadcastMapZoneCounts(targetZone.mapId);
+  if (leftOldMapId !== null && leftOldMapId !== targetZone.mapId) {
+    broadcastMapZoneCounts(leftOldMapId);
+  }
   persistPlayerSnapshot(conn.player);
 }
 
 export function registerClient(ws: WebSocket, player: PrivatePlayerData): void {
-  // Kick duplicate connection for same playerId cleanly
+  // Kick duplicate connection for same playerId cleanly and clear its old zone entry
   const prev = allClients.get(player.id);
   if (prev && prev.ws !== ws) {
+    const prevZone = zones.get(zoneKey(prev.player.mapId, prev.player.zoneId));
+    if (prevZone && prevZone.players.has(player.id)) {
+      prevZone.players.delete(player.id);
+      broadcastZone(prevZone, { type: 'player:leave', playerId: player.id });
+      broadcastMapZoneCounts(prevZone.mapId);
+    }
     try {
       prev.ws.close(1000, 'Logged in elsewhere');
     } catch {
@@ -612,9 +1003,18 @@ export function registerClient(ws: WebSocket, player: PrivatePlayerData): void {
   }
 
   const backfilled = backfillMissingItemOptions(player);
+  const curQ = getActiveQuestDef(player.task.taskId);
+  let migratedTask = false;
+  if (player.task.step === 0 && player.task.count > 0) {
+    player.task.step = player.task.count >= curQ.requiredCount ? 2 : 1;
+    migratedTask = true;
+  } else if (player.task.step > 2) {
+    player.task.step = 2;
+    migratedTask = true;
+  }
   recomputePlayerStats(player);
   loadPersistedEffectsForPlayer(player);
-  if (backfilled) persistPlayerSnapshot(player);
+  if (backfilled || migratedTask) persistPlayerSnapshot(player);
   if (player.hp <= 0) player.hp = player.maxHp;
 
   const conn: ClientConn = {
@@ -630,8 +1030,11 @@ export function registerClient(ws: WebSocket, player: PrivatePlayerData): void {
   };
   allClients.set(player.id, conn);
 
+  player.zoneId = 0;
+  player.pkMode = false;
   send(ws, { type: 'auth:ok', player });
-  joinZone(conn, player.mapId, player.zoneId, player.x, player.y);
+  joinZone(conn, player.mapId, 0, player.x, player.y);
+  void pushSocialState(player.id);
 
   send(ws, {
     type: 'chat',
@@ -649,11 +1052,18 @@ export function registerClient(ws: WebSocket, player: PrivatePlayerData): void {
 export function unregisterClient(playerId: string, ws: WebSocket): void {
   const conn = allClients.get(playerId);
   if (!conn || conn.ws !== ws) return;
+  closeTradeForPlayer(playerId, `${conn.player.name} đã thoát game.`);
+  const duelId = playerDuelMap.get(playerId);
+  if (duelId) {
+    const oppId = getDuelOpponentId(playerId);
+    if (oppId) endDuel(duelId, oppId, playerId, `${conn.player.name} đã thoát game và thua tỷ thí.`, false);
+  }
   allClients.delete(playerId);
   const zone = zones.get(zoneKey(conn.player.mapId, conn.player.zoneId));
   if (zone) {
     zone.players.delete(playerId);
     broadcastZone(zone, { type: 'player:leave', playerId });
+    broadcastMapZoneCounts(zone.mapId);
   }
   persistPlayerSnapshot(conn.player);
 }
@@ -1083,10 +1493,7 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
           player: p,
         });
       }
-      const activeQ = getActiveQuestDef(p.task.taskId);
-      if (activeQ.questType === 'upgrade') {
-        completeCurrentTask(conn, activeQ.rewardYen, activeQ.rewardExp);
-      }
+      advanceTaskOnAction(conn, 'upgrade');
       persistPlayerSnapshot(p);
       break;
     }
@@ -1241,7 +1648,7 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
       });
       emitFx(zone, { kind: 'levelup', x: p.x, y: p.y - 40, text: cls.name });
       persistPlayerSnapshot(p);
-      checkAutoQuestCompletion(conn);
+      promoteQuestIfObjectiveMet(conn, true);
       break;
     }
 
@@ -1249,6 +1656,7 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
       const npcId = Number(msg.npcId);
       const tpl = getNpcTemplate(npcId);
       if (!tpl) return;
+      conn.lastNpcId = npcId;
       send(conn.ws, { type: 'npc:dialog', dialog: buildNpcDialog(npcId, p) });
       break;
     }
@@ -1273,19 +1681,69 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
             entries,
           });
         });
+      } else if (action === 'quest_accept') {
+        const q = getActiveQuestDef(p.task.taskId);
+        if (p.task.step !== 0) {
+          send(conn.ws, { type: 'toast', tone: 'info', text: 'Bạn đã nhận nhiệm vụ này rồi.' });
+          return;
+        }
+        const activeNpcId = msg.npcId !== undefined ? Number(msg.npcId) : conn.lastNpcId ?? -1;
+        const npcHere = zone.map.npcs.some(
+          (n) => (n.id === activeNpcId || ((activeNpcId === 7 || activeNpcId === 8) && (n.id === 7 || n.id === 8))) && isQuestNpcMatch(q, n.id),
+        );
+        if (!isQuestNpcMatch(q, activeNpcId) || !npcHere) {
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'warn',
+            text: `Hãy tới ${getQuestNpcMapName(q.npcMapId)} gặp ${getQuestNpcName(q.npcId)} để nhận nhiệm vụ này!`,
+          });
+          return;
+        }
+        p.task.step = 1;
+        p.task.count = 0;
+        const readyNow = promoteQuestIfObjectiveMet(conn, false);
+        send(conn.ws, { type: 'player:self', player: p });
+        persistPlayerSnapshot(p);
+        if (readyNow) {
+          send(conn.ws, { type: 'npc:dialog', dialog: buildNpcDialog(activeNpcId, p) });
+        } else {
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'success',
+            text: `📜 Đã nhận NV #${q.id + 1}: ${q.name}. Hoàn thành rồi quay về gặp ${getQuestNpcName(q.npcId)} nhận quà!`,
+          });
+        }
       } else if (action === 'quest_complete') {
         const q = getActiveQuestDef(p.task.taskId);
-        if (q.questType === 'talk_npc' && q.targetNpcId !== undefined) {
-          const npcHere = zone.map.npcs.some(
-            (n) => n.id === q.targetNpcId || (q.targetNpcId === 7 && n.id === 8),
-          );
-          if (!npcHere) {
-            send(conn.ws, { type: 'toast', tone: 'warn', text: `Hãy tới ${q.locationHint} để gặp NPC nhiệm vụ!` });
-            return;
-          }
-          grantNpcQuestAssist(conn, zone, q);
-          completeCurrentTask(conn, q.rewardYen, q.rewardExp);
+        if (p.task.step === 1 && isQuestObjectiveMet(p, q)) {
+          p.task.step = 2;
+          p.task.count = q.requiredCount;
         }
+        if (p.task.step !== 2) {
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'warn',
+            text:
+              p.task.step === 0
+                ? `Hãy nhận nhiệm vụ từ ${getQuestNpcName(q.npcId)} trước!`
+                : `Chưa hoàn thành mục tiêu (${Math.min(p.task.count, q.requiredCount)}/${q.requiredCount})!`,
+          });
+          return;
+        }
+        const activeNpcId = msg.npcId !== undefined ? Number(msg.npcId) : conn.lastNpcId ?? -1;
+        const npcHere = zone.map.npcs.some(
+          (n) => (n.id === activeNpcId || ((activeNpcId === 7 || activeNpcId === 8) && (n.id === 7 || n.id === 8))) && isQuestNpcMatch(q, n.id),
+        );
+        if (!isQuestNpcMatch(q, activeNpcId) || !npcHere) {
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'warn',
+            text: `Hãy quay về ${getQuestNpcMapName(q.npcMapId)} gặp ${getQuestNpcName(q.npcId)} để trả nhiệm vụ và nhận thưởng!`,
+          });
+          return;
+        }
+        grantNpcQuestAssist(conn, zone, q);
+        completeCurrentTask(conn, q.rewardYen, q.rewardExp);
       }
       break;
     }
@@ -1333,6 +1791,362 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
       });
       break;
     }
+
+    // --- Social: Friends ---
+    case 'social:get': {
+      void pushSocialState(p.id);
+      break;
+    }
+
+    case 'friend:request': {
+      const targetId = String(msg.targetId || '');
+      void sendFriendRequest(p.id, targetId).then(async (res) => {
+        if (!res.ok) {
+          send(conn.ws, { type: 'toast', tone: 'warn', text: res.message });
+          return;
+        }
+        const targetConn = allClients.get(targetId);
+        if (res.autoAccepted) {
+          send(conn.ws, { type: 'toast', tone: 'success', text: `Hai bạn đã trở thành bạn bè!` });
+          if (targetConn) {
+            send(targetConn.ws, { type: 'toast', tone: 'success', text: `${p.name} đã chấp nhận kết bạn!` });
+          }
+        } else {
+          send(conn.ws, { type: 'toast', tone: 'info', text: 'Đã gửi lời mời kết bạn.' });
+          if (targetConn) {
+            send(targetConn.ws, { type: 'toast', tone: 'info', text: `${p.name} gửi cho bạn một lời mời kết bạn!` });
+          }
+        }
+        await pushSocialState(p.id);
+        await pushSocialState(targetId);
+      });
+      break;
+    }
+
+    case 'friend:respond': {
+      const requesterId = String(msg.requesterId || '');
+      const accept = Boolean(msg.accept);
+      void respondFriendRequest(p.id, requesterId, accept).then(async (res) => {
+        if (!res.ok) {
+          send(conn.ws, { type: 'toast', tone: 'warn', text: res.message || 'Không thể xử lý lời mời.' });
+          return;
+        }
+        const reqConn = allClients.get(requesterId);
+        if (accept) {
+          send(conn.ws, { type: 'toast', tone: 'success', text: 'Đã chấp nhận kết bạn!' });
+          if (reqConn) send(reqConn.ws, { type: 'toast', tone: 'success', text: `${p.name} đã đồng ý kết bạn!` });
+        } else {
+          send(conn.ws, { type: 'toast', tone: 'info', text: 'Đã từ chối lời mời kết bạn.' });
+        }
+        await pushSocialState(p.id);
+        await pushSocialState(requesterId);
+      });
+      break;
+    }
+
+    case 'friend:remove': {
+      const targetId = String(msg.targetId || '');
+      void removeFriendship(p.id, targetId).then(async () => {
+        send(conn.ws, { type: 'toast', tone: 'info', text: 'Đã hủy kết bạn.' });
+        await pushSocialState(p.id);
+        await pushSocialState(targetId);
+      });
+      break;
+    }
+
+    // --- Private Chat (Friends Only) ---
+    case 'pm:history': {
+      const peerId = String(msg.peerId || '');
+      void areFriends(p.id, peerId).then(async (ok) => {
+        if (!ok) {
+          send(conn.ws, { type: 'toast', tone: 'warn', text: 'Chỉ có thể chat riêng với bạn bè!' });
+          return;
+        }
+        const messages = await getPrivateChatHistory(p.id, peerId, 50);
+        send(conn.ws, { type: 'pm:history', peerId, messages });
+      });
+      break;
+    }
+
+    case 'pm:send': {
+      const peerId = String(msg.peerId || '');
+      const text = String(msg.text || '').trim().slice(0, 180);
+      if (!text) return;
+      const nowPm = Date.now();
+      if (nowPm - conn.lastChatAt < 350) return;
+      conn.lastChatAt = nowPm;
+      void areFriends(p.id, peerId).then(async (ok) => {
+        if (!ok) {
+          send(conn.ws, { type: 'toast', tone: 'warn', text: 'Hãy kết bạn trước để chat riêng!' });
+          return;
+        }
+        const saved = await savePrivateMessage(p.id, peerId, p.name, text);
+        send(conn.ws, { type: 'pm:message', msg: saved });
+        const peerConn = allClients.get(peerId);
+        if (peerConn) {
+          send(peerConn.ws, { type: 'pm:message', msg: saved });
+        }
+      });
+      break;
+    }
+
+    // --- Trade (Friends Only, Same Map) ---
+    case 'trade:invite': {
+      const targetId = String(msg.targetId || '');
+      if (playerTradeMap.has(p.id)) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: 'Bạn đang trong một giao dịch khác.' });
+        return;
+      }
+      const targetConn = allClients.get(targetId);
+      if (!targetConn || targetConn.player.mapId !== p.mapId) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: 'Người chơi không ở cùng bản đồ.' });
+        return;
+      }
+      if (playerTradeMap.has(targetId)) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: `${targetConn.player.name} đang bận giao dịch.` });
+        return;
+      }
+      void areFriends(p.id, targetId).then((ok) => {
+        if (!ok) {
+          send(conn.ws, { type: 'toast', tone: 'warn', text: 'Phải kết bạn trước mới có thể giao dịch!' });
+          return;
+        }
+        const inviteId = `tri_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        tradeInvites.set(inviteId, { inviteId, fromId: p.id, toId: targetId, createdAt: Date.now() });
+        send(targetConn.ws, {
+          type: 'trade:invite',
+          invite: { inviteId, fromId: p.id, fromName: p.name, fromLevel: p.level },
+        });
+        send(conn.ws, { type: 'toast', tone: 'info', text: `Đã gửi lời mời giao dịch tới ${targetConn.player.name}.` });
+      });
+      break;
+    }
+
+    case 'trade:respond': {
+      const inviteId = String(msg.inviteId || '');
+      const accept = Boolean(msg.accept);
+      const inv = tradeInvites.get(inviteId);
+      tradeInvites.delete(inviteId);
+      if (!inv || inv.toId !== p.id) return;
+      const fromConn = allClients.get(inv.fromId);
+      if (!accept) {
+        if (fromConn) send(fromConn.ws, { type: 'toast', tone: 'info', text: `${p.name} đã từ chối giao dịch.` });
+        return;
+      }
+      if (!fromConn || fromConn.player.mapId !== p.mapId || playerTradeMap.has(p.id) || playerTradeMap.has(inv.fromId)) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: 'Không thể bắt đầu giao dịch lúc này.' });
+        return;
+      }
+      void areFriends(p.id, inv.fromId).then((ok) => {
+        if (!ok) {
+          send(conn.ws, { type: 'toast', tone: 'warn', text: 'Hai bạn cần kết bạn trước khi giao dịch!' });
+          return;
+        }
+        const tradeId = `tr_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const trade: InternalTradeSession = {
+          tradeId,
+          mapId: p.mapId,
+          a: { playerId: fromConn.player.id, yen: 0, items: [], locked: false, confirmed: false },
+          b: { playerId: p.id, yen: 0, items: [], locked: false, confirmed: false },
+        };
+        activeTrades.set(tradeId, trade);
+        playerTradeMap.set(fromConn.player.id, tradeId);
+        playerTradeMap.set(p.id, tradeId);
+        syncTradeSession(trade);
+      });
+      break;
+    }
+
+    case 'trade:offer': {
+      const tradeId = playerTradeMap.get(p.id);
+      if (!tradeId) return;
+      const trade = activeTrades.get(tradeId);
+      if (!trade) return;
+      const myOffer = trade.a.playerId === p.id ? trade.a : trade.b;
+      const yen = Math.max(0, Math.min(p.yen, Math.floor(Number(msg.yen) || 0)));
+      const rawItems = Array.isArray(msg.items) ? (msg.items as Array<{ uid?: string; quantity?: number }>) : [];
+      const sanitized: Array<{ uid: string; quantity: number }> = [];
+      const seen = new Set<string>();
+      for (const ri of rawItems.slice(0, 12)) {
+        const uid = String(ri.uid || '');
+        if (!uid || seen.has(uid)) continue;
+        const bagItem = p.bag.find((i) => i.uid === uid);
+        if (!bagItem) continue;
+        seen.add(uid);
+        sanitized.push({ uid, quantity: Math.max(1, Math.min(bagItem.quantity, Math.floor(Number(ri.quantity) || 1))) });
+      }
+      myOffer.yen = yen;
+      myOffer.items = sanitized;
+      // Classic safety rule: any edit unlocks & unconfirms both sides
+      trade.a.locked = false;
+      trade.a.confirmed = false;
+      trade.b.locked = false;
+      trade.b.confirmed = false;
+      syncTradeSession(trade);
+      break;
+    }
+
+    case 'trade:lock': {
+      const tradeId = playerTradeMap.get(p.id);
+      if (!tradeId) return;
+      const trade = activeTrades.get(tradeId);
+      if (!trade) return;
+      const myOffer = trade.a.playerId === p.id ? trade.a : trade.b;
+      myOffer.locked = !myOffer.locked;
+      if (!myOffer.locked) {
+        trade.a.confirmed = false;
+        trade.b.confirmed = false;
+      }
+      syncTradeSession(trade);
+      break;
+    }
+
+    case 'trade:confirm': {
+      const tradeId = playerTradeMap.get(p.id);
+      if (!tradeId) return;
+      const trade = activeTrades.get(tradeId);
+      if (!trade || !trade.a.locked || !trade.b.locked) return;
+      const myOffer = trade.a.playerId === p.id ? trade.a : trade.b;
+      myOffer.confirmed = true;
+      if (trade.a.confirmed && trade.b.confirmed) {
+        finalizeTradeSwap(trade);
+      } else {
+        syncTradeSession(trade);
+      }
+      break;
+    }
+
+    case 'trade:cancel': {
+      closeTradeForPlayer(p.id, `${p.name} đã hủy giao dịch.`);
+      break;
+    }
+
+    // --- Duel / PK Tỷ thí (Friends Only, 5000 Yên stake, NO Hiếu chiến!) ---
+    case 'duel:invite': {
+      const targetId = String(msg.targetId || '');
+      if (playerDuelMap.has(p.id)) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: 'Bạn đang trong một trận tỷ thí khác!' });
+        return;
+      }
+      if (p.yen < DUEL_STAKE_YEN) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: `Cần tối thiểu ${DUEL_STAKE_YEN.toLocaleString('vi-VN')} Yên để tỷ thí!` });
+        return;
+      }
+      const targetConn = allClients.get(targetId);
+      if (!targetConn || targetConn.player.mapId !== p.mapId || targetConn.player.hp <= 0) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: 'Người chơi không ở cùng bản đồ hoặc đang kiệt sức.' });
+        return;
+      }
+      if (playerDuelMap.has(targetId)) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: `${targetConn.player.name} đang tỷ thí với người khác.` });
+        return;
+      }
+      if (targetConn.player.yen < DUEL_STAKE_YEN) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: `${targetConn.player.name} chưa đủ ${DUEL_STAKE_YEN.toLocaleString('vi-VN')} Yên để tỷ thí.` });
+        return;
+      }
+      void areFriends(p.id, targetId).then((ok) => {
+        if (!ok) {
+          send(conn.ws, { type: 'toast', tone: 'warn', text: 'Phải kết bạn trước mới có thể PK Tỷ thí!' });
+          return;
+        }
+        const inviteId = `dui_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        duelInvites.set(inviteId, { inviteId, fromId: p.id, toId: targetId, createdAt: Date.now() });
+        send(targetConn.ws, {
+          type: 'duel:invite',
+          invite: { inviteId, fromId: p.id, fromName: p.name, fromLevel: p.level, stakeYen: DUEL_STAKE_YEN },
+        });
+        send(conn.ws, { type: 'toast', tone: 'info', text: `Đã gửi lời mời tỷ thí (${DUEL_STAKE_YEN.toLocaleString('vi-VN')} Yên) tới ${targetConn.player.name}.` });
+      });
+      break;
+    }
+
+    case 'duel:respond': {
+      const inviteId = String(msg.inviteId || '');
+      const accept = Boolean(msg.accept);
+      const inv = duelInvites.get(inviteId);
+      duelInvites.delete(inviteId);
+      if (!inv || inv.toId !== p.id) return;
+      const fromConn = allClients.get(inv.fromId);
+      if (!accept) {
+        if (fromConn) send(fromConn.ws, { type: 'toast', tone: 'info', text: `${p.name} đã từ chối tỷ thí.` });
+        return;
+      }
+      if (
+        !fromConn ||
+        fromConn.player.mapId !== p.mapId ||
+        p.hp <= 0 ||
+        fromConn.player.hp <= 0 ||
+        playerDuelMap.has(p.id) ||
+        playerDuelMap.has(inv.fromId)
+      ) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: 'Không thể bắt đầu tỷ thí lúc này.' });
+        return;
+      }
+      if (p.yen < DUEL_STAKE_YEN || fromConn.player.yen < DUEL_STAKE_YEN) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: `Cả hai cần ít nhất ${DUEL_STAKE_YEN.toLocaleString('vi-VN')} Yên để tỷ thí!` });
+        return;
+      }
+      void areFriends(p.id, inv.fromId).then((ok) => {
+        if (!ok) {
+          send(conn.ws, { type: 'toast', tone: 'warn', text: 'Hai bạn cần kết bạn trước khi tỷ thí!' });
+          return;
+        }
+        const duelId = `duel_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+        const startedAt = Date.now();
+        const duel: InternalDuelSession = {
+          duelId,
+          aId: fromConn.player.id,
+          bId: p.id,
+          mapId: p.mapId,
+          stakeYen: DUEL_STAKE_YEN,
+          startedAt,
+        };
+        activeDuels.set(duelId, duel);
+        playerDuelMap.set(fromConn.player.id, duelId);
+        playerDuelMap.set(p.id, duelId);
+        send(fromConn.ws, {
+          type: 'duel:state',
+          duel: { duelId, opponentId: p.id, opponentName: p.name, stakeYen: DUEL_STAKE_YEN, startedAt },
+        });
+        send(conn.ws, {
+          type: 'duel:state',
+          duel: { duelId, opponentId: fromConn.player.id, opponentName: fromConn.player.name, stakeYen: DUEL_STAKE_YEN, startedAt },
+        });
+        send(fromConn.ws, { type: 'toast', tone: 'warn', text: `⚔️ Tỷ thí với ${p.name} bắt đầu! Cược 5.000 Yên.` });
+        send(conn.ws, { type: 'toast', tone: 'warn', text: `⚔️ Tỷ thí với ${fromConn.player.name} bắt đầu! Cược 5.000 Yên.` });
+      });
+      break;
+    }
+
+    case 'duel:forfeit': {
+      const duelId = playerDuelMap.get(p.id);
+      if (!duelId) return;
+      const oppId = getDuelOpponentId(p.id);
+      if (oppId) endDuel(duelId, oppId, p.id, `${p.name} đã xin thua tỷ thí.`);
+      break;
+    }
+
+    // --- Open-world PK Đồ sát toggle ---
+    case 'pk:toggle': {
+      if (!zone) return;
+      const next = typeof msg.enabled === 'boolean' ? msg.enabled : !p.pkMode;
+      if (next && SAFE_MAP_IDS.has(zone.mapId)) {
+        send(conn.ws, { type: 'toast', tone: 'warn', text: 'Không thể bật Đồ sát trong Làng hoặc Trường học!' });
+        return;
+      }
+      p.pkMode = next;
+      send(conn.ws, {
+        type: 'toast',
+        tone: next ? 'warn' : 'info',
+        text: next
+          ? 'Đã bật ĐỒ SÁT! Tự động tấn công người chơi trong tầm (chú ý thanh hiếu chiến!).'
+          : 'Đã tắt Đồ sát. Người không bật Đồ sát sẽ không thể tấn công bạn.',
+      });
+      send(conn.ws, { type: 'player:self', player: p });
+      broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+      break;
+    }
   }
 }
 
@@ -1354,6 +2168,16 @@ function useConsumableItem(
   const p = conn.player;
   const now = Date.now();
   const spec = CONSUMABLE_SPECS[tpl.id];
+
+  // Lock HP, MP potions & food when Hiếu chiến bar is full (10/10)
+  if ((p.pkPoints ?? 0) >= MAX_PK_POINTS && (tpl.type === 16 || tpl.type === 17 || tpl.type === 18)) {
+    send(conn.ws, {
+      type: 'toast',
+      tone: 'error',
+      text: `Thanh hiếu chiến đã đầy (${MAX_PK_POINTS}/${MAX_PK_POINTS})! Bị khóa dùng bình HP, MP và thức ăn. Hãy farm quái để giảm điểm!`,
+    });
+    return;
+  }
 
   if (tpl.type === 16) {
     // Instant full heal in 1 crisp burst (no timer badge clutter)
@@ -1398,10 +2222,7 @@ function useConsumableItem(
     send(conn.ws, { type: 'player:self', player: p });
     persistPlayerSnapshot(p);
   }
-  const activeQ = getActiveQuestDef(p.task.taskId);
-  if (activeQ.questType === 'use_consumable') {
-    completeCurrentTask(conn, activeQ.rewardYen, activeQ.rewardExp);
-  }
+  advanceTaskOnAction(conn, 'use_consumable');
 }
 
 function useSpecialItem(
@@ -1585,18 +2406,18 @@ function handleAttack(conn: ClientConn, zone: ZoneState, skillTemplateId: number
 
   let skillTpl = getSkillTemplate(skillTemplateId);
   let skillState = p.skills.find((s) => s.templateId === skillTemplateId && s.point > 0);
-  if (!skillTpl || !skillState) {
+  if (!skillTpl || !skillState || skillTpl.type === 0) {
     skillTpl = getSkillTemplate(0);
     skillState = { templateId: 0, point: 1 };
     skillTemplateId = 0;
   }
 
-  const levelData = skillTpl?.levels[Math.max(0, Math.min((skillState.point || 1) - 1, (skillTpl?.levels.length || 1) - 1))];
-  const cdMs = Math.max(320, levelData?.coolDown ?? 450);
+  const levelData = getSkillLevelData(skillTpl, skillState.point || 1);
+  const cdMs = getSkillCooldownMs(skillTpl, skillState.point || 1);
   const lastCd = conn.cooldowns.get(skillTemplateId) ?? 0;
   if (now < lastCd) return;
 
-  const manaCost = skillTemplateId === 0 ? 0 : Math.max(4, levelData?.manaUse ?? 10);
+  const manaCost = getSkillManaCost(skillTemplateId, skillTpl, skillState.point || 1);
   if (p.mp < manaCost) {
     send(conn.ws, { type: 'toast', tone: 'warn', text: 'Không đủ MP!' });
     return;
@@ -1670,10 +2491,31 @@ function handleAttack(conn: ClientConn, zone: ZoneState, skillTemplateId: number
     })
     .slice(0, maxTargets);
 
-  // Face target if one was hit
+  // PvP target detection: Duel opponent OR outside safe maps when attacker OR target has pkMode ON
+  const duelOppId = getDuelOpponentId(p.id);
+  const canOpenWorldPk = !SAFE_MAP_IDS.has(zone.mapId);
+  const pvpTargets = Array.from(zone.players.values())
+    .filter((c) => c.player.id !== p.id && c.player.hp > 0)
+    .filter((c) => {
+      if (duelOppId && c.player.id === duelOppId) return true;
+      if (canOpenWorldPk && (Boolean(p.pkMode) || Boolean(c.player.pkMode))) return true;
+      return false;
+    })
+    .filter((c) => Math.abs(c.player.x - p.x) <= rangeX && Math.abs(c.player.y - p.y) <= rangeY)
+    .slice(0, maxTargets);
+
+  // Face target if one was hit (prefer mob, fall back to PvP target)
   if (candidates.length > 0) {
     p.dir = candidates[0].x >= p.x ? 1 : -1;
+  } else if (pvpTargets.length > 0) {
+    p.dir = pvpTargets[0].player.x >= p.x ? 1 : -1;
   }
+
+  const primaryFxTarget = candidates[0] ?? pvpTargets[0]?.player ?? null;
+  const fxHitTargets = [
+    ...candidates.map((m) => ({ x: m.x, y: m.y })),
+    ...pvpTargets.map((c) => ({ x: c.player.x, y: c.player.y })),
+  ];
 
   broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
   emitFx(zone, {
@@ -1685,9 +2527,9 @@ function handleAttack(conn: ClientConn, zone: ZoneState, skillTemplateId: number
     dir: p.dir,
     playerId: p.id,
     inAir: wasInAir,
-    targetX: candidates[0]?.x ?? p.x + p.dir * (isRanged ? 180 : 76),
-    targetY: candidates[0] ? candidates[0].y - 16 : p.y - 18,
-    hitTargets: candidates.map((m) => ({ x: m.x, y: m.y })),
+    targetX: primaryFxTarget?.x ?? p.x + p.dir * (isRanged ? 180 : 76),
+    targetY: primaryFxTarget ? primaryFxTarget.y - 16 : p.y - 18,
+    hitTargets: fxHitTargets,
     text: getClassPrimaryColor(p.classId),
   });
 
@@ -1728,6 +2570,19 @@ function handleAttack(conn: ClientConn, zone: ZoneState, skillTemplateId: number
       zone.mobRespawnAt.set(mob.id, now + respawnMs);
 
       p.mobsKilled += 1;
+      if ((p.pkPoints ?? 0) > 0) {
+        p.pkMobProgress = (p.pkMobProgress ?? 0) + 1;
+        if (p.pkMobProgress >= MOBS_PER_PK_DECAY) {
+          p.pkMobProgress = 0;
+          p.pkPoints = Math.max(0, (p.pkPoints ?? 0) - 1);
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'success',
+            text: `Farm đủ ${MOBS_PER_PK_DECAY} quái: giảm 1 điểm hiếu chiến (còn ${p.pkPoints}/${MAX_PK_POINTS}).`,
+          });
+          broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+        }
+      }
       const bossMult = mob.levelBoss > 0 ? (mob.levelBoss === 2 ? 6 : 3.5) : 1;
       const expGain = Math.round((45 + mob.level * 28 + Math.pow(mob.level, 1.25) * 6) * bossMult);
       emitFx(zone, { kind: 'exp', x: mob.x, y: mob.y - 48, text: `+${expGain.toLocaleString('vi-VN')} EXP` });
@@ -1813,6 +2668,84 @@ function handleAttack(conn: ClientConn, zone: ZoneState, skillTemplateId: number
     }
 
     broadcastZone(zone, { type: 'mob:update', mob });
+  }
+
+  for (const targetConn of pvpTargets) {
+    const tp = targetConn.player;
+    const isDuelHit = Boolean(duelOppId && tp.id === duelOppId);
+    const dodgeChance = Math.min(35, Math.max(0, (tp.evasion ?? 0) * 0.2 - (p.accuracy ?? 0) * 0.08));
+    if (dodgeChance > 0 && Math.random() * 100 < dodgeChance) {
+      emitFx(zone, { kind: 'miss', x: tp.x, y: tp.y - 36, text: 'Né!' });
+      continue;
+    }
+    const isCrit = Math.random() * 100 < p.crit;
+    const variance = 0.88 + Math.random() * 0.24;
+    const critMult = isCrit ? 1.6 + (p.critDmgBonus ?? 0) / 100 : 1;
+    const rawPvpDmg = Math.max(8, (p.atk * skillMult - tp.def * 0.55) * 0.65 * variance * critMult);
+    const dmg = Math.round(rawPvpDmg);
+    tp.hp = Math.max(0, tp.hp - dmg);
+
+    emitFx(zone, {
+      kind: isCrit ? 'crit' : 'damage',
+      x: tp.x + (Math.random() - 0.5) * 14,
+      y: tp.y - 38,
+      text: isCrit ? `${dmg}!` : `-${dmg}`,
+    });
+
+    if (tp.hp <= 0) {
+      if (isDuelHit) {
+        const activeDuelId = playerDuelMap.get(p.id);
+        if (activeDuelId) {
+          endDuel(activeDuelId, p.id, tp.id);
+        }
+      } else {
+        tp.hp = tp.maxHp;
+        tp.mp = tp.maxMp;
+        tp.state = 'stand';
+        joinZone(targetConn, tp.savedMapId || 22, 0);
+        send(targetConn.ws, {
+          type: 'toast',
+          tone: 'error',
+          text: `Bạn đã bị ${p.name} hạ gục và được đưa về điểm hồi sinh!`,
+        });
+        void persistPlayerSnapshot(tp, true);
+
+        // Penalty only applies if attacker has Đồ sát (pkMode) enabled!
+        if (p.pkMode) {
+          p.pkKills += 1;
+          p.pkPoints = Math.min(MAX_PK_POINTS, (p.pkPoints ?? 0) + 1);
+          const expLoss = Math.max(1, Math.round(p.expToNext * 0.005));
+          p.exp -= expLoss; // Can go negative per requirement!
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'warn',
+            text: `Đồ sát ${tp.name}! +1 hiếu chiến (${p.pkPoints}/${MAX_PK_POINTS}) · -${expLoss.toLocaleString('vi-VN')} EXP.${p.pkPoints >= MAX_PK_POINTS ? ' ĐÃ KHÓA HP/MP/THỨC ĂN!' : ''}`,
+          });
+          broadcastZone(zone, {
+            type: 'chat',
+            msg: {
+              id: `pk_${now}_${Math.random().toString(36).slice(2, 5)}`,
+              channel: 'system',
+              senderId: 'system',
+              senderName: 'Đồ sát',
+              text: `🩸 ${p.name} đã đồ sát ${tp.name} tại ${zone.map.name}!`,
+              timestamp: now,
+            },
+          });
+          broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(p) });
+          void persistPlayerSnapshot(p, true);
+        } else {
+          send(conn.ws, {
+            type: 'toast',
+            tone: 'info',
+            text: `Bạn đã hạ gục kẻ đồ sát ${tp.name} (không tăng điểm hiếu chiến).`,
+          });
+        }
+      }
+    } else {
+      send(targetConn.ws, { type: 'player:self', player: tp });
+      broadcastZone(zone, { type: 'player:publicUpdate', player: toPublicPlayer(tp) });
+    }
   }
 
   send(conn.ws, { type: 'player:self', player: p });
@@ -2035,23 +2968,40 @@ function collectDrop(conn: ClientConn, zone: ZoneState, dropId: string, isAutoWa
 function buildNpcDialog(npcId: number, p: PrivatePlayerData): NpcDialogPayload {
   const dialog = buildNpcDialogBase(npcId, p);
   const quest = getActiveQuestDef(p.task.taskId);
-  const isTargetNpc =
-    quest.questType === 'talk_npc' &&
-    (quest.targetNpcId === npcId || (quest.targetNpcId === 7 && npcId === 8));
+  if (!isQuestNpcMatch(quest, npcId)) {
+    return dialog;
+  }
 
-  if (isTargetNpc) {
-    const assistText = quest.npcAssist ? ` · Quà: ${quest.npcAssist.label}` : '';
+  const qTag = quest.repeatable ? 'Tuần tra' : `#${quest.id + 1}`;
+  const assistText = quest.npcAssist ? ` · Quà thêm: ${quest.npcAssist.label}` : '';
+  const rewardSummary = `${quest.rewardYen.toLocaleString('vi-VN')} Yên · ${quest.rewardExp.toLocaleString('vi-VN')} EXP${assistText}`;
+
+  if (p.task.step === 0) {
+    dialog.options = [
+      {
+        id: 'quest_accept',
+        label: `📜 Nhận NV ${qTag}: ${quest.name} (${rewardSummary})`,
+        action: 'quest_accept',
+      },
+      ...dialog.options,
+    ];
+    const intro = quest.storyText
+      ? `📜 [Nhiệm vụ mới ${qTag}] ${quest.name}\n${quest.storyText}\nMục tiêu: ${quest.targetLabel} (${quest.requiredCount}).`
+      : `📜 [Nhiệm vụ mới ${qTag}] ${quest.name}\nMục tiêu: ${quest.targetLabel} (${quest.requiredCount}) · Địa điểm: ${quest.locationHint}.`;
+    dialog.greeting = `${intro}\n\n(${dialog.greeting})`;
+  } else if (p.task.step === 2 || isQuestObjectiveMet(p, quest)) {
     dialog.options = [
       {
         id: 'quest_complete',
-        label: `📜 [NV #${quest.id + 1}] ${quest.name}${assistText}`,
+        label: `🎁 Trả NV ${qTag}: ${quest.name} (Nhận ${rewardSummary})`,
         action: 'quest_complete',
       },
       ...dialog.options,
     ];
-    if (quest.storyText) {
-      dialog.greeting = `${quest.storyText}\n\n(${dialog.greeting})`;
-    }
+    dialog.greeting = `✅ Xuất sắc! Con đã hoàn thành mục tiêu nhiệm vụ "${quest.name}". Hãy nhận phần thưởng từ ta!\n\n(${dialog.greeting})`;
+  } else {
+    const progress = Math.min(p.task.count, quest.requiredCount);
+    dialog.greeting = `📌 Nhiệm vụ đang làm (${qTag}): ${quest.name} — ${quest.targetLabel} (${progress}/${quest.requiredCount}). Khi xong hãy quay lại gặp ta nhận quà!\n\n(${dialog.greeting})`;
   }
   return dialog;
 }
@@ -2062,7 +3012,15 @@ function buildNpcDialogBase(npcId: number, p: PrivatePlayerData): NpcDialogPaylo
 
   if (npcId === 12) {
     const quest = getActiveQuestDef(p.task.taskId);
-    const taskText = `Nhiệm vụ hiện tại (#${quest.id + 1}/100): ${quest.name} — ${quest.targetLabel} (${p.task.count}/${quest.requiredCount}). Gợi ý: ${quest.locationHint}.`;
+    const questNpcName = getQuestNpcName(quest.npcId);
+    const questMapName = getQuestNpcMapName(quest.npcMapId);
+    const taskText = isQuestNpcMatch(quest, npcId)
+      ? `Ta có nhiệm vụ #${quest.id + 1}/100 (${quest.name}) dành cho con.`
+      : p.task.step === 0
+        ? `Nhiệm vụ tiếp theo (#${quest.id + 1}/100: ${quest.name}) do ${questNpcName} tại ${questMapName} giao.`
+        : p.task.step === 2
+          ? `Con đã xong mục tiêu NV #${quest.id + 1} (${quest.name}) — hãy gặp ${questNpcName} (${questMapName}) trả nhiệm vụ & nhận quà!`
+          : `Con đang làm NV #${quest.id + 1}/100: ${quest.name} (${p.task.count}/${quest.requiredCount}) của ${questNpcName} (${questMapName}).`;
     return {
       npcId,
       name,
@@ -2289,8 +3247,11 @@ function canMobStepTo(map: MapTemplate, nextX: number, y: number, dir: number, i
 }
 
 // Start authoritative 10Hz game simulation loop
+let simTick = 0;
 setInterval(() => {
+  simTick += 1;
   const now = Date.now();
+  const isPatrolSyncTick = simTick % 2 === 0;
 
   for (const zone of zones.values()) {
     if (zone.players.size === 0) continue;
@@ -2461,7 +3422,7 @@ setInterval(() => {
         if (!canMobStepTo(zone.map, nextX, mob.y, mob.dir, Boolean(tpl.flying))) {
           mob.dir = mob.dir === 1 ? -1 : 1;
         } else {
-          mob.x = nextX;
+          mob.x = Math.round(nextX * 10) / 10;
           if (mob.x > mob.homeX + range) {
             mob.x = mob.homeX + range;
             mob.dir = -1;
@@ -2469,7 +3430,9 @@ setInterval(() => {
             mob.x = mob.homeX - range;
             mob.dir = 1;
           }
-          changedMobs.push(mob);
+          if (isPatrolSyncTick) {
+            changedMobs.push(mob);
+          }
         }
       }
     }

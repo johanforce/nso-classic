@@ -27,6 +27,8 @@ export interface QuestDef {
   storyText?: string;
   mobTemplateIds: number[] | 'any_high';
   questType?: QuestType;
+  npcId: number;
+  npcMapId: number;
   targetNpcId?: number;
   targetMapId?: number;
   requiredLevel?: number;
@@ -36,6 +38,60 @@ export interface QuestDef {
   travelMapId?: number;
   npcAssist?: NpcAssistBonus;
   repeatable?: boolean;
+}
+
+export const QUEST_NPC_META: Record<number, { name: string; defaultMapId: number; mapName: string }> = {
+  0: { name: 'Kanata', defaultMapId: 1, mapName: '3 Trường Học' },
+  1: { name: 'Furoya', defaultMapId: 1, mapName: '3 Trường Học' },
+  2: { name: 'Ameji', defaultMapId: 1, mapName: '3 Trường Học' },
+  3: { name: 'Kiriko', defaultMapId: 22, mapName: 'Làng / Trường / Trạm tiếp tế' },
+  4: { name: 'Tabemono', defaultMapId: 22, mapName: 'Làng Tone / Kojin / 3 Trường' },
+  5: { name: 'Kamakura', defaultMapId: 22, mapName: 'Làng / Trường / Tiền đồn' },
+  6: { name: 'Kenshinto', defaultMapId: 22, mapName: 'Làng Tone / Kojin / Động Thủy Thạch' },
+  7: { name: 'Umayaki', defaultMapId: 22, mapName: 'Làng / Trường / Rừng Tuyết' },
+  8: { name: 'Umayaki', defaultMapId: 1, mapName: '3 Trường Học' },
+  9: { name: 'Cô Toyotomi', defaultMapId: 1, mapName: 'Trường Hirosaki' },
+  10: { name: 'Thầy Ookamesama', defaultMapId: 72, mapName: 'Trường Ookaza' },
+  11: { name: 'Thầy Kazeto', defaultMapId: 27, mapName: 'Trường Haruna' },
+  12: { name: 'Tajima', defaultMapId: 22, mapName: 'Làng Tone' },
+  15: { name: 'Fujiwara', defaultMapId: 8, mapName: 'Sông Watamaro / Cổ Mộ / Đỉnh Băng' },
+  19: { name: 'Kirin', defaultMapId: 10, mapName: 'Làng Kojin' },
+  24: { name: 'Okanechan', defaultMapId: 22, mapName: 'Làng Tone / Kojin / 3 Trường' },
+  25: { name: 'Rikudou', defaultMapId: 1, mapName: '3 Trường Học' },
+  26: { name: 'Goosho', defaultMapId: 10, mapName: 'Làng / Trường / Thung Lũng Kuro / Rừng Tuyết' },
+  28: { name: 'Shinwa', defaultMapId: 1, mapName: '3 Trường Học' },
+  29: { name: 'Chị Hằng', defaultMapId: 22, mapName: 'Làng Tone' },
+  30: { name: 'Rakkii', defaultMapId: 72, mapName: 'Trường Ookaza' },
+};
+
+export const QUEST_MAP_NAMES: Record<number, string> = {
+  1: 'Trường Hirosaki',
+  8: 'Sông Watamaro',
+  10: 'Làng Kojin',
+  22: 'Làng Tone',
+  27: 'Trường Haruna',
+  33: 'Thung Lũng Kuro',
+  36: 'Cổ Mộ Bạch Long',
+  39: 'Động Thủy Thạch',
+  42: 'Rừng Bạch Dương Tuyết',
+  46: 'Tuyệt Đỉnh Băng Phong',
+  72: 'Trường Ookaza',
+};
+
+export function normalizeQuestNpcId(npcId: number): number {
+  return npcId === 8 ? 7 : npcId;
+}
+
+export function isQuestNpcMatch(quest: Pick<QuestDef, 'npcId'>, npcId: number): boolean {
+  return normalizeQuestNpcId(quest.npcId) === normalizeQuestNpcId(npcId);
+}
+
+export function getQuestNpcName(npcId: number): string {
+  return QUEST_NPC_META[npcId]?.name ?? `NPC #${npcId}`;
+}
+
+export function getQuestNpcMapName(npcMapId: number): string {
+  return QUEST_MAP_NAMES[npcMapId] ?? `Bản đồ #${npcMapId}`;
 }
 
 export const QUEST_CHAPTERS: Record<number, { title: string; lvRange: string }> = {
@@ -51,7 +107,7 @@ export const QUEST_CHAPTERS: Record<number, { title: string; lvRange: string }> 
   10: { title: 'Hồi X · Đại Chiến Huyền Thoại Boss 50–100', lvRange: 'Lv.50–100' },
 };
 
-export const GAME_QUESTS: readonly QuestDef[] = [
+const RAW_GAME_QUESTS: readonly Omit<QuestDef, 'npcId' | 'npcMapId'>[] = [
   // ==================== HỒI I: TÂN THỦ LÀNG TONE (0..9) ====================
   {
     id: 0,
@@ -1268,8 +1324,8 @@ export const GAME_QUESTS: readonly QuestDef[] = [
     id: 77,
     chapter: 8,
     name: 'Thợ rèn trong hang sâu',
-    targetLabel: 'Gặp Kenshinto tại Động Thủy Thạch cường hóa vũ khí',
-    locationHint: 'Động Thủy Thạch',
+    targetLabel: 'Cường hóa trang bị tại Lò rèn Kenshinto (Động Thủy Thạch)',
+    locationHint: 'Động Thủy Thạch (Kenshinto)',
     mobTemplateIds: [],
     questType: 'upgrade',
     requiredCount: 1,
@@ -1351,7 +1407,7 @@ export const GAME_QUESTS: readonly QuestDef[] = [
   {
     id: 83,
     chapter: 9,
-    name: 'Trạm tuyết Umayaki & Goosho',
+    name: 'Trạm tuyết Goosho',
     targetLabel: 'Gặp Goosho tại Rừng Bạch Dương Tuyết nhận quân nhu chống rét',
     locationHint: 'Rừng Bạch Dương Tuyết (cổng tây)',
     mobTemplateIds: [],
@@ -1441,7 +1497,7 @@ export const GAME_QUESTS: readonly QuestDef[] = [
     id: 89,
     chapter: 9,
     name: 'Lời thề Tuyệt Đỉnh Băng Phong',
-    targetLabel: 'Gặp Kamakura trên Tuyệt Đỉnh Băng Phong & hạ 30 quái đỉnh tuyết',
+    targetLabel: 'Hạ 30 quái trên Tuyệt Đỉnh Băng Phong cho Kamakura',
     locationHint: 'Tuyệt Đỉnh Băng Phong (Lv.75-78)',
     mobTemplateIds: [17, 20, 14],
     questType: 'mob',
@@ -1610,12 +1666,140 @@ export const GAME_QUESTS: readonly QuestDef[] = [
   },
 ];
 
+// Phân bố đều 100 nhiệm vụ (0..99) cho toàn bộ 20 NPC (mỗi NPC đúng 5 nhiệm vụ,
+// người giao và người trả/nhận thưởng cùng 1 NPC duy nhất).
+export const QUEST_GIVER_ASSIGNMENT: Record<number, { npcId: number; npcMapId: number }> = {
+  0: { npcId: 12, npcMapId: 22 },
+  1: { npcId: 4, npcMapId: 22 },
+  2: { npcId: 0, npcMapId: 1 },
+  3: { npcId: 5, npcMapId: 22 },
+  4: { npcId: 24, npcMapId: 22 },
+  5: { npcId: 3, npcMapId: 22 },
+  6: { npcId: 9, npcMapId: 1 },
+  7: { npcId: 3, npcMapId: 22 },
+  8: { npcId: 6, npcMapId: 22 },
+  9: { npcId: 6, npcMapId: 22 },
+  10: { npcId: 4, npcMapId: 22 },
+  11: { npcId: 7, npcMapId: 22 },
+  12: { npcId: 2, npcMapId: 1 },
+  13: { npcId: 1, npcMapId: 1 },
+  14: { npcId: 3, npcMapId: 22 },
+  15: { npcId: 0, npcMapId: 1 },
+  16: { npcId: 10, npcMapId: 72 },
+  17: { npcId: 28, npcMapId: 1 },
+  18: { npcId: 29, npcMapId: 22 },
+  19: { npcId: 12, npcMapId: 22 },
+  20: { npcId: 8, npcMapId: 1 },
+  21: { npcId: 24, npcMapId: 22 },
+  22: { npcId: 0, npcMapId: 1 },
+  23: { npcId: 28, npcMapId: 1 },
+  24: { npcId: 11, npcMapId: 27 },
+  25: { npcId: 29, npcMapId: 22 },
+  26: { npcId: 15, npcMapId: 8 },
+  27: { npcId: 4, npcMapId: 22 },
+  28: { npcId: 15, npcMapId: 8 },
+  29: { npcId: 2, npcMapId: 1 },
+  30: { npcId: 12, npcMapId: 22 },
+  31: { npcId: 29, npcMapId: 22 },
+  32: { npcId: 28, npcMapId: 27 },
+  33: { npcId: 24, npcMapId: 22 },
+  34: { npcId: 19, npcMapId: 10 },
+  35: { npcId: 1, npcMapId: 1 },
+  36: { npcId: 5, npcMapId: 10 },
+  37: { npcId: 6, npcMapId: 10 },
+  38: { npcId: 10, npcMapId: 72 },
+  39: { npcId: 7, npcMapId: 10 },
+  40: { npcId: 19, npcMapId: 10 },
+  41: { npcId: 4, npcMapId: 10 },
+  42: { npcId: 1, npcMapId: 27 },
+  43: { npcId: 29, npcMapId: 22 },
+  44: { npcId: 25, npcMapId: 1 },
+  45: { npcId: 7, npcMapId: 10 },
+  46: { npcId: 19, npcMapId: 10 },
+  47: { npcId: 24, npcMapId: 10 },
+  48: { npcId: 2, npcMapId: 27 },
+  49: { npcId: 25, npcMapId: 1 },
+  50: { npcId: 11, npcMapId: 27 },
+  51: { npcId: 26, npcMapId: 10 },
+  52: { npcId: 26, npcMapId: 33 },
+  53: { npcId: 0, npcMapId: 27 },
+  54: { npcId: 3, npcMapId: 33 },
+  55: { npcId: 25, npcMapId: 27 },
+  56: { npcId: 26, npcMapId: 33 },
+  57: { npcId: 1, npcMapId: 72 },
+  58: { npcId: 2, npcMapId: 72 },
+  59: { npcId: 9, npcMapId: 1 },
+  60: { npcId: 19, npcMapId: 10 },
+  61: { npcId: 12, npcMapId: 22 },
+  62: { npcId: 10, npcMapId: 72 },
+  63: { npcId: 6, npcMapId: 10 },
+  64: { npcId: 5, npcMapId: 10 },
+  65: { npcId: 15, npcMapId: 36 },
+  66: { npcId: 5, npcMapId: 36 },
+  67: { npcId: 30, npcMapId: 72 },
+  68: { npcId: 9, npcMapId: 1 },
+  69: { npcId: 11, npcMapId: 27 },
+  70: { npcId: 15, npcMapId: 36 },
+  71: { npcId: 4, npcMapId: 10 },
+  72: { npcId: 8, npcMapId: 72 },
+  73: { npcId: 1, npcMapId: 27 },
+  74: { npcId: 30, npcMapId: 72 },
+  75: { npcId: 3, npcMapId: 39 },
+  76: { npcId: 19, npcMapId: 10 },
+  77: { npcId: 6, npcMapId: 39 },
+  78: { npcId: 28, npcMapId: 72 },
+  79: { npcId: 0, npcMapId: 72 },
+  80: { npcId: 30, npcMapId: 72 },
+  81: { npcId: 2, npcMapId: 72 },
+  82: { npcId: 30, npcMapId: 72 },
+  83: { npcId: 26, npcMapId: 42 },
+  84: { npcId: 26, npcMapId: 42 },
+  85: { npcId: 24, npcMapId: 10 },
+  86: { npcId: 28, npcMapId: 27 },
+  87: { npcId: 30, npcMapId: 72 },
+  88: { npcId: 29, npcMapId: 22 },
+  89: { npcId: 5, npcMapId: 46 },
+  90: { npcId: 25, npcMapId: 72 },
+  91: { npcId: 12, npcMapId: 22 },
+  92: { npcId: 10, npcMapId: 72 },
+  93: { npcId: 11, npcMapId: 27 },
+  94: { npcId: 15, npcMapId: 46 },
+  95: { npcId: 9, npcMapId: 1 },
+  96: { npcId: 10, npcMapId: 72 },
+  97: { npcId: 11, npcMapId: 27 },
+  98: { npcId: 9, npcMapId: 1 },
+  99: { npcId: 25, npcMapId: 1 },
+};
+
+export const GAME_QUESTS: readonly QuestDef[] = RAW_GAME_QUESTS.map((q) => {
+  const assign = QUEST_GIVER_ASSIGNMENT[q.id] ?? { npcId: q.targetNpcId ?? 12, npcMapId: 22 };
+  return {
+    ...q,
+    npcId: assign.npcId,
+    npcMapId: assign.npcMapId,
+  };
+});
+
 export const REPEATABLE_QUEST_BASE_ID = GAME_QUESTS.length;
+
+const REPEATABLE_ROTATION: Array<{ npcId: number; npcMapId: number }> = [
+  { npcId: 12, npcMapId: 22 },
+  { npcId: 19, npcMapId: 10 },
+  { npcId: 9, npcMapId: 1 },
+  { npcId: 10, npcMapId: 72 },
+  { npcId: 11, npcMapId: 27 },
+  { npcId: 15, npcMapId: 46 },
+  { npcId: 5, npcMapId: 36 },
+  { npcId: 3, npcMapId: 39 },
+  { npcId: 26, npcMapId: 42 },
+  { npcId: 25, npcMapId: 1 },
+];
 
 export function getActiveQuestDef(taskId: number): QuestDef {
   const fixed = GAME_QUESTS.find((q) => q.id === taskId);
   if (fixed) return fixed;
   const patrolIndex = Math.max(1, taskId - REPEATABLE_QUEST_BASE_ID + 1);
+  const assign = REPEATABLE_ROTATION[(patrolIndex - 1) % REPEATABLE_ROTATION.length];
   return {
     id: taskId,
     chapter: 10,
@@ -1624,6 +1808,8 @@ export function getActiveQuestDef(taskId: number): QuestDef {
     locationHint: 'Chuỗi Hang Động Ngầm (Lv.48-59) & Núi Tuyết Cựu Binh (Lv.60-78)',
     mobTemplateIds: 'any_high',
     questType: 'mob',
+    npcId: assign.npcId,
+    npcMapId: assign.npcMapId,
     requiredCount: 15,
     rewardYen: 55000,
     rewardExp: 120000,

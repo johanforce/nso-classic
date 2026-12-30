@@ -120,6 +120,39 @@ export interface SkillTemplate {
   levels: SkillLevel[];
 }
 
+export function getSkillLevelData(
+  skillTpl: SkillTemplate | undefined,
+  point: number,
+): SkillLevel | undefined {
+  if (!skillTpl || !skillTpl.levels || skillTpl.levels.length === 0) return undefined;
+  // gameData levels array usually starts at point=0 (unlearned placeholder); match exact point first
+  const exact = skillTpl.levels.find((l) => l.point === point);
+  if (exact) return exact;
+  const clamped = Math.max(0, Math.min(point, skillTpl.levels.length - 1));
+  return skillTpl.levels[clamped];
+}
+
+export function getSkillCooldownMs(
+  skillTpl: SkillTemplate | undefined,
+  point: number,
+): number {
+  const lvl = getSkillLevelData(skillTpl, point);
+  const raw = lvl?.coolDown ?? 450;
+  // Guard against placeholder 0ms or extreme 800s entries
+  const fallback = raw > 0 ? raw : 450;
+  return Math.max(320, Math.min(120000, fallback));
+}
+
+export function getSkillManaCost(
+  skillTemplateId: number,
+  skillTpl: SkillTemplate | undefined,
+  point: number,
+): number {
+  if (skillTemplateId === 0) return 0;
+  const lvl = getSkillLevelData(skillTpl, point);
+  return Math.max(4, lvl?.manaUse ?? 10);
+}
+
 export interface ItemTemplate {
   id: number;
   type: number; // 0=hat,1=weapon,2=armor,3=neck,4=glove,5=ring,6=pant,7=jade,8=shoe,9=amulet,16=hp,17=mp,18=food,19=yen,26=stone
@@ -247,6 +280,8 @@ export interface PublicPlayerState {
   petTemplateId?: number | null;
   buffActiveUntil: number;
   bossAura?: 'gold' | 'red' | null;
+  pkMode?: boolean;
+  pkPoints?: number;
   lastSkillId: number;
   lastAttackAt: number;
 }
@@ -305,8 +340,84 @@ export interface PrivatePlayerData extends PublicPlayerState {
   task: PlayerTaskState;
   savedMapId: number;
   pkKills: number;
+  pkPoints?: number;
+  pkMobProgress?: number;
   mobsKilled: number;
   activeEffects?: ActiveEffect[];
+}
+
+export interface FriendEntry {
+  id: string;
+  name: string;
+  classId: number;
+  level: number;
+  gender: number;
+  hair: number;
+  online: boolean;
+  mapId?: number;
+}
+
+export interface FriendRequestEntry {
+  id: string; // requesterId or addresseeId
+  name: string;
+  classId: number;
+  level: number;
+  gender: number;
+  hair: number;
+  direction: 'incoming' | 'outgoing';
+}
+
+export interface SocialStatePayload {
+  friends: FriendEntry[];
+  incoming: FriendRequestEntry[];
+  outgoing: FriendRequestEntry[];
+}
+
+export interface PrivateChatMessage {
+  id: string;
+  senderId: string;
+  receiverId: string;
+  senderName: string;
+  text: string;
+  timestamp: number;
+}
+
+export interface TradePartyState {
+  playerId: string;
+  name: string;
+  yen: number;
+  items: ItemInstance[];
+  locked: boolean;
+  confirmed: boolean;
+}
+
+export interface TradeSessionPayload {
+  tradeId: string;
+  self: TradePartyState;
+  partner: TradePartyState;
+}
+
+export interface TradeInvitePayload {
+  inviteId: string;
+  fromId: string;
+  fromName: string;
+  fromLevel: number;
+}
+
+export interface DuelInvitePayload {
+  inviteId: string;
+  fromId: string;
+  fromName: string;
+  fromLevel: number;
+  stakeYen: number;
+}
+
+export interface DuelActivePayload {
+  duelId: string;
+  opponentId: string;
+  opponentName: string;
+  stakeYen: number;
+  startedAt: number;
 }
 
 export interface MobRuntimeState {
@@ -376,7 +487,18 @@ export interface NpcDialogPayload {
   options: Array<{
     id: string;
     label: string;
-    action: 'shop' | 'upgrade' | 'enroll' | 'travel' | 'task' | 'heal' | 'save' | 'leaderboard' | 'quest_complete' | 'close';
+    action:
+      | 'shop'
+      | 'upgrade'
+      | 'enroll'
+      | 'travel'
+      | 'task'
+      | 'heal'
+      | 'save'
+      | 'leaderboard'
+      | 'quest_accept'
+      | 'quest_complete'
+      | 'close';
     storeType?: number;
     classId?: number;
     mapId?: number;
@@ -407,6 +529,7 @@ export type ServerWsMessage =
     }
   | { type: 'player:join'; player: PublicPlayerState }
   | { type: 'player:leave'; playerId: string }
+  | { type: 'zone:counts'; mapId: number; zoneCounts: number[] }
   | {
       type: 'player:moved';
       playerId: string;
@@ -429,6 +552,15 @@ export type ServerWsMessage =
   | { type: 'toast'; text: string; tone?: 'info' | 'success' | 'warn' | 'error' }
   | { type: 'upgrade:result'; success: boolean; message: string; player: PrivatePlayerData }
   | { type: 'leaderboard'; entries: LeaderboardEntry[] }
+  | { type: 'social:state'; social: SocialStatePayload }
+  | { type: 'pm:message'; msg: PrivateChatMessage }
+  | { type: 'pm:history'; peerId: string; messages: PrivateChatMessage[] }
+  | { type: 'trade:invite'; invite: TradeInvitePayload }
+  | { type: 'trade:state'; trade: TradeSessionPayload }
+  | { type: 'trade:closed'; reason: string }
+  | { type: 'duel:invite'; invite: DuelInvitePayload }
+  | { type: 'duel:state'; duel: DuelActivePayload }
+  | { type: 'duel:ended'; won: boolean; opponentName: string; yenDelta: number }
   | { type: 'pong'; ts: number };
 
 export type AccountApprovalStatus = 'pending' | 'approved' | 'rejected';

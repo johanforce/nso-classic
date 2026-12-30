@@ -20,6 +20,7 @@ import {
   registerAccount,
   setAccountApprovalByPlayerId,
   setAccountBannedByPlayerId,
+  validateSessionDetailed,
 } from './server/accounts.ts';
 import {
   changeAdminPassword,
@@ -577,9 +578,19 @@ async function bootstrap() {
         try {
           const parsed = JSON.parse(text) as { type?: string; token?: string };
           if (parsed.type === 'auth' && typeof parsed.token === 'string') {
-            const session = await getSession(parsed.token);
-            const player = session ? await getPlayerForSession(session) : null;
-            if (!session || !player || !(await isAccountActiveByPlayerId(player.id))) {
+            const validation = await validateSessionDetailed(parsed.token);
+            if (validation.status === 'db_error') {
+              ws.send(JSON.stringify({ type: 'toast', tone: 'warn', text: 'Máy chủ đang bận, đang tự kết nối lại...' }));
+              ws.close(1011, 'Transient DB error');
+              return;
+            }
+            if (validation.status === 'invalid') {
+              ws.send(JSON.stringify({ type: 'auth:error', message: 'Phiên đăng nhập không hợp lệ, chưa được duyệt hoặc đã bị khóa.' }));
+              ws.close();
+              return;
+            }
+            const player = await getPlayerForSession(validation.session);
+            if (!player || !(await isAccountActiveByPlayerId(player.id))) {
               ws.send(JSON.stringify({ type: 'auth:error', message: 'Phiên đăng nhập không hợp lệ, chưa được duyệt hoặc đã bị khóa.' }));
               ws.close();
               return;
@@ -589,7 +600,8 @@ async function bootstrap() {
           }
         } catch (err) {
           console.error('WS auth error:', err);
-          ws.send(JSON.stringify({ type: 'auth:error', message: 'Không thể xác thực phiên chơi.' }));
+          ws.send(JSON.stringify({ type: 'toast', tone: 'warn', text: 'Kết nối xác thực tạm lỗi, đang thử lại...' }));
+          ws.close(1011, 'Transient auth error');
         }
         return;
       }

@@ -10,6 +10,7 @@ import {
   Shield,
   Trophy,
   User,
+  Users,
   X,
 } from 'lucide-react';
 import type { MapTemplate, PrivatePlayerData } from '../../shared/types.ts';
@@ -21,6 +22,7 @@ interface MobileMenuDialogProps {
   map: MapTemplate;
   zoneId: number;
   zoneCounts: number[];
+  socialBadgeCount: number;
   isFullscreen: boolean;
   onClose: () => void;
   onOpenPanel: (panel: ActivePanel) => void;
@@ -35,6 +37,7 @@ export default function MobileMenuDialog({
   map,
   zoneId,
   zoneCounts,
+  socialBadgeCount,
   isFullscreen,
   onClose,
   onOpenPanel,
@@ -59,6 +62,7 @@ export default function MobileMenuDialog({
     { id: 'skills', label: 'Kỹ năng', icon: BookOpen, badge: player.skillPoints },
     { id: 'tasks', label: 'Nhiệm vụ', icon: ScrollText, badge: 0 },
     { id: 'worldmap', label: 'Bản đồ', icon: MapIcon, badge: 0 },
+    { id: 'social', label: 'Bạn bè', icon: Users, badge: socialBadgeCount },
     { id: 'notebook', label: 'Sổ tay', icon: BookMarked, badge: 0 },
     { id: 'npcguide', label: 'Thông tin NPC', icon: GraduationCap, badge: 0 },
     { id: 'leaderboard', label: 'Xếp hạng', icon: Trophy, badge: 0 },
@@ -156,31 +160,22 @@ export default function MobileMenuDialog({
             </button>
           </div>
 
-          {/* Map & Zone Switcher */}
-          <div className="nso-slot rounded-xl p-2.5 space-y-2">
-            <div className="flex items-center justify-between text-xs">
-              <span className="font-bold text-[#ffd97d]">{map.name}</span>
-              <span className="text-[11px] text-[#cbb08c] font-num">Đang ở Khu {zoneId}</span>
+          {/* Current Map Info (Single shared zone) */}
+          <div className="nso-slot rounded-xl p-2.5 flex items-center justify-between gap-2">
+            <div>
+              <div className="text-xs font-bold text-[#ffd97d]">{map.name}</div>
+              <div className="text-[11px] text-[#7dd3fc] font-num">Khu chung · Tất cả người chơi cùng khu</div>
             </div>
-            <div className="grid grid-cols-5 gap-1.5">
-              {zoneCounts.map((cnt, z) => (
-                <button
-                  key={z}
-                  type="button"
-                  onClick={() => {
-                    onSwitchZone(z);
-                    onClose();
-                  }}
-                  className={`min-h-[38px] rounded-lg text-[11px] font-num font-semibold border transition-colors whitespace-nowrap ${
-                    z === zoneId
-                      ? 'bg-[#b8732a] border-[#f4c87a] text-white'
-                      : 'bg-[#1a120c] border-[#6e4c2d] text-[#d4b891] hover:border-[#f4b942]'
-                  }`}
-                >
-                  Khu {z} ({cnt})
-                </button>
-              ))}
-            </div>
+            <button
+              type="button"
+              onClick={() => {
+                onClose();
+                onOpenPanel('worldmap');
+              }}
+              className="nso-btn-secondary px-3 min-h-[36px] rounded-lg text-[11px] font-semibold text-[#f5ead6] whitespace-nowrap"
+            >
+              Đổi bản đồ
+            </button>
           </div>
 
           {/* Logout Row */}
