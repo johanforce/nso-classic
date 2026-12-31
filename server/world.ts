@@ -1232,7 +1232,7 @@ function advanceHiddenMotoQuest(conn: ClientConn, mobTemplateId: number, mobLeve
     send(conn.ws, {
       type: 'toast',
       tone: 'success',
-      text: `🏍️ Đã đủ ${HIDDEN_MOTO_TARGET}/${HIDDEN_MOTO_TARGET} Lõi Động Cơ Cổ! Quay về gặp Thợ rèn Kenshinto để lắp ráp Xe Moto Hỏa Ảnh!`,
+      text: `🏍️ Đã đủ ${HIDDEN_MOTO_TARGET}/${HIDDEN_MOTO_TARGET} Lõi Động Cơ Cổ! Quay về gặp Thợ rèn Kenshinto để lắp ráp Kawasaki H2R Hỏa Long!`,
     });
   } else {
     send(conn.ws, {
@@ -2309,7 +2309,7 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
           send(conn.ws, {
             type: 'toast',
             tone: 'warn',
-            text: 'Hành trang đã đầy! Hãy dọn trống ít nhất 1 ô rồi quay lại nhận Xe Moto Hỏa Ảnh.',
+            text: 'Hành trang đã đầy! Hãy dọn trống ít nhất 1 ô rồi quay lại nhận Kawasaki H2R Hỏa Long.',
           });
           return;
         }
@@ -2317,11 +2317,11 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
           p.task.completedIds.push(HIDDEN_MOTO_DONE_FLAG);
         }
         p.yen += HIDDEN_MOTO_QUEST.rewardYen;
-        emitFx(zone, { kind: 'levelup', x: p.x, y: p.y - 44, text: 'Xe Moto Hỏa Ảnh!' });
+        emitFx(zone, { kind: 'levelup', x: p.x, y: p.y - 44, text: 'Kawasaki H2R Hỏa Long!' });
         send(conn.ws, {
           type: 'toast',
           tone: 'success',
-          text: `🏍️ Chúc mừng! Bạn đã nhận [Vàng] Xe Moto Hỏa Ảnh (+25.000 Yên, +30.000 EXP)! Mở Hành trang để trang bị ngay.`,
+          text: `🏍️ Chúc mừng! Bạn đã nhận [Vàng] Kawasaki H2R Hỏa Long (+25.000 Yên, +30.000 EXP)! Mở Hành trang để trang bị ngay.`,
         });
         broadcastWorld({
           type: 'chat',
@@ -2330,7 +2330,7 @@ export function handleClientMessage(playerId: string, rawPayload: string): void 
             channel: 'system',
             senderId: 'system',
             senderName: 'Bí mật',
-            text: `🏍️ ${p.name} đã khám phá Nhiệm vụ ẩn của Kenshinto và chế tạo thành công [Vàng] Xe Moto Hỏa Ảnh!`,
+            text: `🏍️ ${p.name} đã khám phá Nhiệm vụ ẩn của Kenshinto và chế tạo thành công [Vàng] Kawasaki H2R Hỏa Long!`,
             timestamp: Date.now(),
           },
         });
@@ -4071,12 +4071,12 @@ function buildNpcDialog(npcId: number, p: PrivatePlayerData): NpcDialogPayload {
       dialog.options = [
         {
           id: 'hidden_complete',
-          label: '🏍️ [Nhiệm vụ ẩn] Lắp ráp & Nhận Xe Moto Hỏa Ảnh',
+          label: '🏍️ [Nhiệm vụ ẩn] Lắp ráp & Nhận Kawasaki H2R Hỏa Long',
           action: 'hidden_complete',
         },
         ...dialog.options,
       ];
-      dialog.greeting = `🏍️ Tuyệt vời! Con đã mang đủ ${hm.target}/${hm.target} Lõi Động Cơ Cổ! Ta có thể rèn xong chiếc Xe Moto Hỏa Ảnh ngay bây giờ!\n\n(${dialog.greeting})`;
+      dialog.greeting = `🏍️ Tuyệt vời! Con đã mang đủ ${hm.target}/${hm.target} Lõi Động Cơ Cổ! Ta có thể rèn xong siêu mô tô Kawasaki H2R Hỏa Long ngay bây giờ!\n\n(${dialog.greeting})`;
     } else if (hm.stage === 'active') {
       dialog.greeting = `⚙️ [Nhiệm vụ ẩn: ${HIDDEN_MOTO_QUEST.name}] Con đã thu thập ${hm.progress}/${hm.target} Lõi Động Cơ Cổ (hạ quái Lv.15+ để tìm thêm).\n\n(${dialog.greeting})`;
     }

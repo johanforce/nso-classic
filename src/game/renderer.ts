@@ -2452,9 +2452,12 @@ export function renderGameWorld(
   }
 
   // 7. Players rendered with EXACT official nj_part + CharInfo[30][4][3] + nj_skill poses!
+  updateMotoTrailClock(map.id, time);
   const orderedPlayers = [...state.players].sort((a, b) =>
     a.id === state.selfId ? 1 : b.id === state.selfId ? -1 : 0,
   );
+  // Step & render world-space blazing fire trails behind all mounted bikes first
+  drawMotoWorldTrails(ctx, orderedPlayers, state.selfId, time, nowEpoch);
   for (const pl of orderedPlayers) {
     const activeSkillFx = findLatestPlayerSkillFx(state.fxList, pl.id, time);
     drawAuthenticPlayer(ctx, pl, pl.id === state.selfId, time, nowEpoch, catalog, activeSkillFx);
@@ -2463,6 +2466,7 @@ export function renderGameWorld(
       drawSpeechBubble(ctx, pl.x, pl.y - 62, bubble.text);
     }
   }
+  drawMotoFrontEmbers(ctx, time);
 
   // 8. Authentic Skill & Attack VFX (nj_skill + nj_effect + nj_arrow)
   for (const fx of state.fxList) {
@@ -3300,11 +3304,12 @@ function drawPartAssembly(
   time = 0,
   bossAura: 'gold' | 'red' | null = null,
   maskIconId = 0,
+  hideLegs = false,
 ): boolean {
   const headPart = getPartDef(headPartId);
   const bodyPart = getPartDef(bodyPartId);
-  const legPart = getPartDef(legPartId);
-  if (!headPart || !bodyPart || !legPart) return false;
+  const legPart = hideLegs ? null : getPartDef(legPartId);
+  if (!headPart || !bodyPart || (!hideLegs && !legPart)) return false;
 
   const frame = CHAR_INFO[Math.max(0, Math.min(CHAR_INFO.length - 1, cf))];
   const weaponPart = weaponPartId > 0 ? getPartDef(weaponPartId) : null;
@@ -3350,9 +3355,10 @@ function drawPartAssembly(
   }
 
   // 2. Exact official draw order from unity/Char.cs & unity/Npc.cs: head (0), leg (1), body (2)
+  // Skip leg layer (slot 1) when mounted so standing legs never poke through the bike.
   const layers: Array<{ slot: number; part: typeof headPart }> = [
     { slot: 0, part: headPart },
-    { slot: 1, part: legPart },
+    ...(!hideLegs && legPart ? [{ slot: 1, part: legPart }] : []),
     { slot: 2, part: bodyPart },
   ];
 
@@ -3410,43 +3416,716 @@ function drawPartAssembly(
   return drewAny;
 }
 
-function drawMotoWheel(ctx: CanvasRenderingContext2D, cx: number, cy: number, spin: number): void {
+interface MotoTrailNode {
+  x: number;
+  y: number;
+  born: number;
+  life: number;
+  width: number;
+  power: number;
+  dir: number;
+}
+
+interface MotoFireParticle {
+  kind: 'flame' | 'spark' | 'ring' | 'smoke';
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+  born: number;
+  life: number;
+  size: number;
+  front: boolean;
+  alpha: number;
+  hue: 'fire' | 'nitro' | 'ember';
+  groundY: number;
+}
+
+interface MotoGroundFlame {
+  x: number;
+  y: number;
+  born: number;
+  life: number;
+  width: number;
+  dir: number;
+  alpha: number;
+}
+
+interface MotoPlayerTrack {
+  nodes: MotoTrailNode[];
+  lastEmitAt: number;
+  lastGroundAt: number;
+  lastBackfireAt: number;
+  prevSpeed: number;
+  prevX: number;
+  prevY: number;
+  dir: number;
+  alpha: number;
+}
+
+const motoTracks = new Map<string, MotoPlayerTrack>();
+let motoParticles: MotoFireParticle[] = [];
+let motoGroundFlames: MotoGroundFlame[] = [];
+let motoLastMapId = -1;
+let motoLastTime = 0;
+let motoDtMs = 16;
+
+function updateMotoTrailClock(mapId: number, time: number): void {
+  if (mapId !== motoLastMapId || time < motoLastTime - 200 || time - motoLastTime > 1200) {
+    motoTracks.clear();
+    motoParticles = [];
+    motoGroundFlames = [];
+    motoLastMapId = mapId;
+    motoDtMs = 16;
+  } else {
+    motoDtMs = Math.max(1, Math.min(50, time - motoLastTime));
+  }
+  motoLastTime = time;
+}
+
+function getMotoKinematics(
+  vx: number,
+  vy: number,
+  state: PublicPlayerState['state'],
+  time: number,
+): { moving: boolean; speedNorm: number; tilt: number; rumble: number } {
+  const absVx = Math.abs(vx);
+  const moving = state === 'run' || absVx > 22;
+  const speedNorm = Math.min(1, absVx / 245);
+  const tilt =
+    vy < -50
+      ? -0.155
+      : vy > 95
+        ? 0.045
+        : moving
+          ? -0.042 - speedNorm * 0.032
+          : 0;
+  const rumble = Math.sin(time * (moving ? 0.068 : 0.028)) * (moving ? 0.55 + speedNorm * 0.35 : 0.22);
+  return { moving, speedNorm, tilt, rumble };
+}
+
+function getMotoExhaustTipWorld(
+  x: number,
+  y: number,
+  dir: number,
+  tilt: number,
+  rumble: number,
+): { ex: number; ey: number; angle: number } {
+  // Local nozzle tip of the upswept Kawasaki carbon muffler
+  const lx = -19.8;
+  const ly = -12.6;
+  const cos = Math.cos(tilt);
+  const sin = Math.sin(tilt);
+  const rx = lx * cos - ly * sin;
+  const ry = lx * sin + ly * cos;
+  const sign = dir >= 0 ? 1 : -1;
+  return {
+    ex: x + rx * sign,
+    ey: y + rumble + ry,
+    // Flame blasts slightly downward-back following the angled exhaust canister
+    angle: sign >= 0 ? Math.PI - 0.16 + tilt : 0.16 - tilt,
+  };
+}
+
+function spawnMotoParticle(p: MotoFireParticle): void {
+  if (motoParticles.length >= 260) {
+    motoParticles.shift();
+  }
+  motoParticles.push(p);
+}
+
+function updateAndEmitMotoTrails(
+  players: PublicPlayerState[],
+  selfId: string,
+  time: number,
+  nowEpoch: number,
+): void {
+  const aliveIds = new Set<string>();
+  const dt = motoDtMs / 1000;
+
+  for (const pl of players) {
+    const isDead = pl.hp <= 0 || pl.state === 'dead';
+    const isMounted = !isDead && pl.mountTemplateId != null;
+    if (!isMounted) continue;
+
+    aliveIds.add(pl.id);
+    const isStealthed = Boolean(pl.stealthUntil && pl.stealthUntil > nowEpoch);
+    const alpha = isStealthed ? (pl.id === selfId ? 0.5 : 0.2) : 1;
+    const { moving, speedNorm, tilt, rumble } = getMotoKinematics(pl.vx, pl.vy, pl.state, time);
+    const dir = pl.dir >= 0 ? 1 : -1;
+    const { ex, ey } = getMotoExhaustTipWorld(pl.x, pl.y, dir, tilt, rumble);
+
+    let track = motoTracks.get(pl.id);
+    if (!track) {
+      track = {
+        nodes: [],
+        lastEmitAt: 0,
+        lastGroundAt: 0,
+        lastBackfireAt: 0,
+        prevSpeed: Math.abs(pl.vx),
+        prevX: pl.x,
+        prevY: pl.y,
+        dir,
+        alpha,
+      };
+      motoTracks.set(pl.id, track);
+    }
+
+    // Clear ribbon on teleport / respawn jump
+    if (Math.hypot(pl.x - track.prevX, pl.y - track.prevY) > 140) {
+      track.nodes = [];
+    }
+
+    track.alpha = alpha;
+    track.dir = dir;
+
+    const absVx = Math.abs(pl.vx);
+    const accelJump = absVx - track.prevSpeed > 55 || (pl.vy < -110 && time - track.lastBackfireAt > 420);
+    const onGroundLike = Math.abs(pl.vy) < 40 && pl.state !== 'jump' && pl.state !== 'fall';
+
+    // Record world-space ribbon nodes continuously when riding or pulsing subtly when idle
+    const emitGap = moving ? 14 : 46;
+    if (time - track.lastEmitAt >= emitGap) {
+      track.lastEmitAt = time;
+      const jitterY = moving ? (Math.random() - 0.5) * 1.4 : (Math.random() - 0.5) * 0.6;
+      track.nodes.push({
+        x: ex,
+        y: ey + jitterY,
+        born: time,
+        life: moving ? 380 + speedNorm * 140 : 170,
+        width: moving ? 4.4 + speedNorm * 3.8 : 2.3,
+        power: moving ? 0.65 + speedNorm * 0.35 : 0.32,
+        dir,
+      });
+      if (track.nodes.length > 34) {
+        track.nodes.shift();
+      }
+
+      // Billowing flame puffs peeling off exhaust tip
+      if (moving) {
+        const puffCount = speedNorm > 0.55 ? 2 : 1;
+        for (let i = 0; i < puffCount; i++) {
+          spawnMotoParticle({
+            kind: 'flame',
+            x: ex - dir * (2 + Math.random() * 6),
+            y: ey + (Math.random() - 0.5) * 2.5,
+            vx: -dir * (38 + Math.random() * 58 + speedNorm * 35),
+            vy: -14 - Math.random() * 24,
+            born: time,
+            life: 240 + Math.random() * 210,
+            size: 4.0 + Math.random() * 3.8 + speedNorm * 2.5,
+            front: false,
+            alpha,
+            hue: i === 1 && speedNorm > 0.72 && Math.random() < 0.24 ? 'nitro' : 'fire',
+            groundY: pl.y,
+          });
+        }
+
+        // Faint dark smoke curl rising above flames for realistic fiery contrast
+        if (Math.random() < 0.38) {
+          spawnMotoParticle({
+            kind: 'smoke',
+            x: ex - dir * (6 + Math.random() * 8),
+            y: ey - 2,
+            vx: -dir * (20 + Math.random() * 25),
+            vy: -22 - Math.random() * 18,
+            born: time,
+            life: 400 + Math.random() * 260,
+            size: 4.5 + Math.random() * 4.5,
+            front: false,
+            alpha: alpha * 0.48,
+            hue: 'fire',
+            groundY: pl.y,
+          });
+        }
+
+        // Whipping molten sparks/embers from exhaust & rear tire
+        if (Math.random() < 0.78) {
+          spawnMotoParticle({
+            kind: 'spark',
+            x: ex - dir * 2,
+            y: ey + (Math.random() - 0.5) * 3,
+            vx: -dir * (85 + Math.random() * 105 + speedNorm * 40),
+            vy: -38 + Math.random() * 58,
+            born: time,
+            life: 260 + Math.random() * 260,
+            size: 1.5 + Math.random() * 1.4,
+            front: Math.random() < 0.35,
+            alpha,
+            hue: Math.random() < 0.16 ? 'nitro' : 'ember',
+            groundY: pl.y,
+          });
+        }
+      } else if (Math.random() < 0.42) {
+        // Menacing idle heat ember rising from the exhaust
+        spawnMotoParticle({
+          kind: 'spark',
+          x: ex - dir * 2,
+          y: ey + (Math.random() - 0.5) * 1.6,
+          vx: -dir * (16 + Math.random() * 22),
+          vy: -22 - Math.random() * 20,
+          born: time,
+          life: 260 + Math.random() * 180,
+          size: 1.1 + Math.random() * 0.9,
+          front: false,
+          alpha: alpha * 0.85,
+          hue: 'ember',
+          groundY: pl.y,
+        });
+      }
+    }
+
+    // Backfire shockwave ring & spark burst on hard acceleration / launch / periodic redline pop
+    if (
+      (accelJump || (moving && speedNorm > 0.78 && time - track.lastBackfireAt > 620 + Math.random() * 350)) &&
+      time - track.lastBackfireAt > 260
+    ) {
+      track.lastBackfireAt = time;
+      spawnMotoParticle({
+        kind: 'ring',
+        x: ex - dir * 3,
+        y: ey,
+        vx: -dir * 26,
+        vy: -2,
+        born: time,
+        life: 260,
+        size: 3.5,
+        front: true,
+        alpha,
+        hue: Math.random() < 0.32 ? 'nitro' : 'fire',
+        groundY: pl.y,
+      });
+      for (let k = 0; k < 5; k++) {
+        spawnMotoParticle({
+          kind: 'spark',
+          x: ex - dir * 2,
+          y: ey,
+          vx: -dir * (95 + Math.random() * 120),
+          vy: -55 + Math.random() * 90,
+          born: time,
+          life: 260 + Math.random() * 200,
+          size: 1.6 + Math.random() * 1.5,
+          front: k % 2 === 0,
+          alpha,
+          hue: k === 0 ? 'nitro' : 'ember',
+          groundY: pl.y,
+        });
+      }
+    }
+
+    // Blazing ground tire scorch trail when speeding on the ground!
+    if (moving && onGroundLike && time - track.lastGroundAt >= 26) {
+      track.lastGroundAt = time;
+      motoGroundFlames.push({
+        x: pl.x - dir * 15,
+        y: pl.y,
+        born: time,
+        life: 320 + speedNorm * 220,
+        width: 11 + speedNorm * 9,
+        dir,
+        alpha,
+      });
+      if (motoGroundFlames.length > 75) {
+        motoGroundFlames.shift();
+      }
+      // Hot friction spark kicking off the rear tire contact patch
+      if (Math.random() < 0.65) {
+        spawnMotoParticle({
+          kind: 'spark',
+          x: pl.x - dir * 16,
+          y: pl.y - 1,
+          vx: -dir * (65 + Math.random() * 85),
+          vy: -25 - Math.random() * 48,
+          born: time,
+          life: 220 + Math.random() * 180,
+          size: 1.3 + Math.random() * 1.2,
+          front: true,
+          alpha,
+          hue: 'ember',
+          groundY: pl.y,
+        });
+      }
+    }
+
+    // Trim expired ribbon nodes
+    while (track.nodes.length > 0 && time - track.nodes[0].born > track.nodes[0].life) {
+      track.nodes.shift();
+    }
+
+    track.prevSpeed = absVx;
+    track.prevX = pl.x;
+    track.prevY = pl.y;
+  }
+
+  // Prune tracks that faded out completely
+  for (const [id, track] of motoTracks.entries()) {
+    while (track.nodes.length > 0 && time - track.nodes[0].born > track.nodes[0].life) {
+      track.nodes.shift();
+    }
+    if (!aliveIds.has(id) && track.nodes.length === 0) {
+      motoTracks.delete(id);
+    }
+  }
+
+  // Update world-space particles
+  for (let i = motoParticles.length - 1; i >= 0; i--) {
+    const pt = motoParticles[i];
+    if (time - pt.born >= pt.life) {
+      motoParticles.splice(i, 1);
+      continue;
+    }
+    pt.x += pt.vx * dt;
+    pt.y += pt.vy * dt;
+    if (pt.kind === 'spark') {
+      pt.vy += 170 * dt;
+      pt.vx *= Math.pow(0.28, dt);
+      if (pt.y > pt.groundY && pt.vy > 0) {
+        pt.y = pt.groundY;
+        pt.vy = -pt.vy * 0.42;
+      }
+    } else if (pt.kind === 'flame') {
+      pt.vx *= Math.pow(0.18, dt);
+      pt.vy -= 26 * dt;
+    } else if (pt.kind === 'smoke') {
+      pt.vx *= Math.pow(0.25, dt);
+      pt.vy -= 14 * dt;
+    }
+  }
+
+  // Prune expired ground fire strips
+  for (let i = motoGroundFlames.length - 1; i >= 0; i--) {
+    if (time - motoGroundFlames[i].born >= motoGroundFlames[i].life) {
+      motoGroundFlames.splice(i, 1);
+    }
+  }
+}
+
+function drawMotoRibbonPass(
+  ctx: CanvasRenderingContext2D,
+  nodes: MotoTrailNode[],
+  time: number,
+  alpha: number,
+): void {
+  if (nodes.length < 2) return;
+
   ctx.save();
-  ctx.translate(cx, cy);
-  ctx.rotate(spin);
+  ctx.globalCompositeOperation = 'lighter';
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
 
-  // Outer rubber tire
-  ctx.fillStyle = '#14151a';
-  ctx.beginPath();
-  ctx.arc(0, 0, 7.2, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = '#2e333f';
-  ctx.lineWidth = 1;
-  ctx.stroke();
+  for (let i = 1; i < nodes.length; i++) {
+    const a = nodes[i - 1];
+    const b = nodes[i];
+    if (Math.hypot(b.x - a.x, b.y - a.y) > 95) continue;
 
-  // Gold/crimson alloy rim
-  ctx.strokeStyle = '#f59e0b';
-  ctx.lineWidth = 1.6;
-  ctx.beginPath();
-  ctx.arc(0, 0, 4.4, 0, Math.PI * 2);
-  ctx.stroke();
+    const ageA = Math.max(0, Math.min(1, (time - a.born) / a.life));
+    const ageB = Math.max(0, Math.min(1, (time - b.born) / b.life));
+    const keep = 1 - (ageA + ageB) * 0.5;
+    if (keep <= 0.02) continue;
 
-  // Spinning spokes
-  ctx.strokeStyle = '#cbd5e1';
-  ctx.lineWidth = 1.1;
-  for (let i = 0; i < 3; i++) {
-    const a = (i * Math.PI) / 3;
+    // Organic flame wave undulation along the ribbon tail
+    const waveA = Math.sin(time * 0.032 + i * 0.85) * (1.8 * ageA);
+    const waveB = Math.sin(time * 0.032 + (i + 1) * 0.85) * (1.8 * ageB);
+    const riseA = -ageA * 4.5;
+    const riseB = -ageB * 4.5;
+
+    const x1 = a.x;
+    const y1 = a.y + waveA + riseA;
+    const x2 = b.x;
+    const y2 = b.y + waveB + riseB;
+    const w = Math.max(0.8, ((a.width + b.width) * 0.5) * (0.28 + keep * 0.92));
+
+    // Outer crimson-red roaring inferno ribbon
+    ctx.strokeStyle = `rgba(220, 38, 38, ${0.58 * keep * alpha})`;
+    ctx.lineWidth = w * 1.95;
     ctx.beginPath();
-    ctx.moveTo(Math.cos(a) * -4.2, Math.sin(a) * -4.2);
-    ctx.lineTo(Math.cos(a) * 4.2, Math.sin(a) * 4.2);
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+
+    // Mid blazing orange flame layer
+    ctx.strokeStyle = `rgba(249, 115, 22, ${0.72 * keep * alpha})`;
+    ctx.lineWidth = w * 1.25;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+
+    // Inner incandescent yellow-gold stream
+    ctx.strokeStyle = `rgba(253, 224, 71, ${0.86 * keep * keep * alpha})`;
+    ctx.lineWidth = w * 0.62;
+    ctx.beginPath();
+    ctx.moveTo(x1, y1);
+    ctx.lineTo(x2, y2);
+    ctx.stroke();
+
+    // White-hot Kawasaki core right out of the pipe
+    if (keep > 0.55) {
+      ctx.strokeStyle = `rgba(255, 255, 240, ${0.9 * (keep - 0.55) * 2.1 * alpha})`;
+      ctx.lineWidth = Math.max(0.9, w * 0.28);
+      ctx.beginPath();
+      ctx.moveTo(x1, y1);
+      ctx.lineTo(x2, y2);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
+function drawMotoParticle(ctx: CanvasRenderingContext2D, pt: MotoFireParticle, time: number): void {
+  const p = Math.max(0, Math.min(1, (time - pt.born) / pt.life));
+  const fade = 1 - p;
+
+  if (pt.kind === 'smoke') {
+    const r = pt.size * (0.7 + p * 1.15);
+    ctx.save();
+    ctx.fillStyle = `rgba(15, 23, 42, ${fade * pt.alpha * 0.42})`;
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+    return;
+  }
+
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+
+  if (pt.kind === 'flame') {
+    const r = pt.size * (0.72 + p * 0.85) * (1 - p * 0.35);
+    const g = ctx.createRadialGradient(pt.x, pt.y, 0.2, pt.x, pt.y, Math.max(1, r));
+    if (pt.hue === 'nitro') {
+      g.addColorStop(0, `rgba(236, 253, 245, ${fade * 0.9 * pt.alpha})`);
+      g.addColorStop(0.35, `rgba(74, 222, 128, ${fade * 0.78 * pt.alpha})`);
+      g.addColorStop(0.75, `rgba(14, 165, 233, ${fade * 0.45 * pt.alpha})`);
+      g.addColorStop(1, 'rgba(0, 0, 0, 0)');
+    } else {
+      g.addColorStop(0, `rgba(255, 251, 225, ${fade * 0.88 * pt.alpha})`);
+      g.addColorStop(0.32, `rgba(251, 191, 36, ${fade * 0.76 * pt.alpha})`);
+      g.addColorStop(0.68, `rgba(249, 115, 22, ${fade * 0.52 * pt.alpha})`);
+      g.addColorStop(1, 'rgba(220, 38, 38, 0)');
+    }
+    ctx.fillStyle = g;
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, Math.max(1, r), 0, Math.PI * 2);
+    ctx.fill();
+  } else if (pt.kind === 'spark') {
+    const tailX = pt.x - pt.vx * 0.042;
+    const tailY = pt.y - pt.vy * 0.042;
+    ctx.strokeStyle =
+      pt.hue === 'nitro'
+        ? `rgba(134, 239, 172, ${fade * pt.alpha})`
+        : `rgba(254, 215, 170, ${fade * pt.alpha})`;
+    ctx.lineWidth = Math.max(0.8, pt.size * fade);
+    ctx.lineCap = 'round';
+    ctx.beginPath();
+    ctx.moveTo(tailX, tailY);
+    ctx.lineTo(pt.x, pt.y);
+    ctx.stroke();
+
+    ctx.fillStyle = `rgba(255, 255, 240, ${fade * pt.alpha})`;
+    ctx.beginPath();
+    ctx.arc(pt.x, pt.y, Math.max(0.6, pt.size * 0.48), 0, Math.PI * 2);
+    ctx.fill();
+  } else if (pt.kind === 'ring') {
+    const rx = (pt.size + p * 8.5) * 0.52;
+    const ry = pt.size + p * 10.5;
+    ctx.strokeStyle =
+      pt.hue === 'nitro'
+        ? `rgba(74, 222, 128, ${fade * 0.85 * pt.alpha})`
+        : `rgba(253, 224, 71, ${fade * 0.88 * pt.alpha})`;
+    ctx.lineWidth = Math.max(0.8, 2.4 * fade);
+    ctx.beginPath();
+    ctx.ellipse(pt.x, pt.y, rx, ry, 0, 0, Math.PI * 2);
     ctx.stroke();
   }
 
-  // Center brake hub
-  ctx.fillStyle = '#fde047';
+  ctx.restore();
+}
+
+function drawMotoWorldTrails(
+  ctx: CanvasRenderingContext2D,
+  players: PublicPlayerState[],
+  selfId: string,
+  time: number,
+  nowEpoch: number,
+): void {
+  updateAndEmitMotoTrails(players, selfId, time, nowEpoch);
+
+  // 1. Scorching ground fire patches behind the rear wheel
+  if (motoGroundFlames.length > 0) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    for (const gf of motoGroundFlames) {
+      const p = Math.max(0, Math.min(1, (time - gf.born) / gf.life));
+      const keep = 1 - p;
+      const flicker = 0.8 + 0.3 * Math.sin(time * 0.055 + gf.x * 0.3);
+      const hw = gf.width * 0.5 * (0.65 + keep * 0.55);
+
+      const g = ctx.createRadialGradient(gf.x, gf.y - 1, 0.5, gf.x, gf.y - 1, Math.max(2, hw));
+      g.addColorStop(0, `rgba(254, 240, 138, ${0.65 * keep * gf.alpha})`);
+      g.addColorStop(0.45, `rgba(249, 115, 22, ${0.52 * keep * gf.alpha})`);
+      g.addColorStop(1, 'rgba(220, 38, 38, 0)');
+      ctx.fillStyle = g;
+      ctx.beginPath();
+      ctx.ellipse(gf.x, gf.y - 0.5, hw, 2.6 + keep * 1.8, 0, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Sharp dancing ground flame licks
+      const fh = (3.4 + 4.8 * keep) * flicker;
+      ctx.fillStyle = `rgba(249, 115, 22, ${0.72 * keep * gf.alpha})`;
+      ctx.beginPath();
+      ctx.moveTo(gf.x - hw * 0.45, gf.y);
+      ctx.lineTo(gf.x - gf.dir * 2.4, gf.y - fh);
+      ctx.lineTo(gf.x + hw * 0.25, gf.y);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = `rgba(254, 249, 195, ${0.7 * keep * keep * gf.alpha})`;
+      ctx.beginPath();
+      ctx.moveTo(gf.x - hw * 0.22, gf.y);
+      ctx.lineTo(gf.x - gf.dir * 1.2, gf.y - fh * 0.58);
+      ctx.lineTo(gf.x + hw * 0.12, gf.y);
+      ctx.closePath();
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  // 2. Smoke layer behind ribbons for punchy silhouette contrast
+  for (const pt of motoParticles) {
+    if (pt.kind === 'smoke') drawMotoParticle(ctx, pt, time);
+  }
+
+  // 3. Long sweeping world-space blazing exhaust flame ribbons
+  for (const track of motoTracks.values()) {
+    drawMotoRibbonPass(ctx, track.nodes, time, track.alpha);
+  }
+
+  // 4. Back-layer flame puffs & sparks
+  for (const pt of motoParticles) {
+    if (!pt.front && pt.kind !== 'smoke') drawMotoParticle(ctx, pt, time);
+  }
+}
+
+function drawMotoFrontEmbers(ctx: CanvasRenderingContext2D, time: number): void {
+  for (const pt of motoParticles) {
+    if (pt.front) drawMotoParticle(ctx, pt, time);
+  }
+}
+
+function drawMotoWheel(
+  ctx: CanvasRenderingContext2D,
+  cx: number,
+  cy: number,
+  radius: number,
+  spin: number,
+  speedNorm: number,
+  isRear: boolean,
+): void {
+  ctx.save();
+  ctx.translate(cx, cy);
+
+  // Subtle blazing orange heat glow behind rear wheel when ripping at high speed
+  if (isRear && speedNorm > 0.25) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    const heatGrad = ctx.createRadialGradient(-2, 1, radius * 0.4, -2, 1, radius + 4.5 * speedNorm);
+    heatGrad.addColorStop(0, `rgba(249, 115, 22, ${0.38 * speedNorm})`);
+    heatGrad.addColorStop(1, 'rgba(220, 38, 38, 0)');
+    ctx.fillStyle = heatGrad;
+    ctx.beginPath();
+    ctx.arc(-2, 1, radius + 4.5 * speedNorm, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  // Rotating tire + forged Y-spokes + Kawasaki lime rim stripe
+  ctx.save();
+  ctx.rotate(spin);
+
+  // Outer fat racing slick tire
+  ctx.fillStyle = '#090d12';
   ctx.beginPath();
-  ctx.arc(0, 0, 1.8, 0, Math.PI * 2);
+  ctx.arc(0, 0, radius, 0, Math.PI * 2);
   ctx.fill();
+
+  // Tire sidewall highlight & micro tread notches
+  ctx.strokeStyle = '#1e293b';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.arc(0, 0, radius - 0.6, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Deep matte rim barrel
+  const rimR = radius - 2.15;
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath();
+  ctx.arc(0, 0, rimR, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Signature Kawasaki Ninja Lime Green rim stripe (glows brighter at speed!)
+  ctx.strokeStyle = '#22c55e';
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(0, 0, rimR + 0.1, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.strokeStyle = speedNorm > 0.3 ? '#86efac' : '#4ade80';
+  ctx.lineWidth = 0.7;
+  ctx.beginPath();
+  ctx.arc(0, 0, rimR + 0.15, 0, Math.PI * 2);
+  ctx.stroke();
+
+  // Forged 5-spoke split Y-pattern
+  ctx.strokeStyle = '#64748b';
+  ctx.lineWidth = 1.05;
+  for (let i = 0; i < 5; i++) {
+    const a = (i * Math.PI * 2) / 5;
+    ctx.beginPath();
+    ctx.moveTo(Math.cos(a - 0.18) * 1.6, Math.sin(a - 0.18) * 1.6);
+    ctx.lineTo(Math.cos(a) * (rimR - 0.4), Math.sin(a) * (rimR - 0.4));
+    ctx.moveTo(Math.cos(a + 0.18) * 1.6, Math.sin(a + 0.18) * 1.6);
+    ctx.lineTo(Math.cos(a) * (rimR - 0.4), Math.sin(a) * (rimR - 0.4));
+    ctx.stroke();
+  }
+
+  // Drilled floating steel brake rotor
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 1.0;
+  ctx.beginPath();
+  ctx.arc(0, 0, 2.7, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.strokeStyle = '#475569';
+  ctx.lineWidth = 0.6;
+  ctx.setLineDash([1.1, 1.3]);
+  ctx.beginPath();
+  ctx.arc(0, 0, 2.7, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.setLineDash([]);
+
+  // Center axle cap with Kawasaki lime bolt ring
+  ctx.fillStyle = '#39ff14';
+  ctx.beginPath();
+  ctx.arc(0, 0, 1.25, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#0f172a';
+  ctx.beginPath();
+  ctx.arc(0, 0, 0.55, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.restore();
+
+  // Fixed high-speed lime neon rim motion arc (does not spin)
+  if (speedNorm > 0.35) {
+    ctx.save();
+    ctx.globalCompositeOperation = 'lighter';
+    ctx.strokeStyle = `rgba(74, 222, 128, ${0.42 * speedNorm})`;
+    ctx.lineWidth = 1.3;
+    ctx.beginPath();
+    ctx.arc(0, 0, rimR + 0.15, Math.PI * 0.65, Math.PI * 1.45);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   ctx.restore();
 }
 
@@ -3462,26 +4141,30 @@ function drawMotoMount(
   isStealthed: boolean,
   isSelf: boolean,
 ): void {
-  const moving = state === 'run' || Math.abs(vx) > 25;
-  const wheelieTilt = vy < -45 ? -0.14 : moving ? -0.045 : 0;
-  const rumble = Math.sin(time * (moving ? 0.055 : 0.025)) * (moving ? 0.55 : 0.25);
-  const wheelSpin = (x * 0.14 * (dir >= 0 ? 1 : -1)) + (moving ? time * 0.015 : 0);
+  const { moving, speedNorm, tilt, rumble } = getMotoKinematics(vx, vy, state, time);
+  const wheelSpin = x * 0.135 * (dir >= 0 ? 1 : -1) + (moving ? time * (0.018 + speedNorm * 0.01) : 0);
 
   ctx.save();
   if (isStealthed) {
     ctx.globalAlpha = isSelf ? 0.52 : 0.22;
   }
 
-  // Speed wind streaks behind the motorcycle when riding fast
+  // Aggressive speed wind streaks (cyan/lime + fiery ember slash)
   if (moving) {
     ctx.save();
-    for (let s = 0; s < 3; s++) {
-      const offset = ((time * 0.16 + s * 11) % 24);
-      const sx = x - dir * (18 + offset);
-      const sy = y - 5 - s * 5.5;
-      const len = 10 + (s % 2) * 5;
-      ctx.strokeStyle = s === 1 ? 'rgba(251, 146, 60, 0.55)' : 'rgba(226, 232, 240, 0.42)';
-      ctx.lineWidth = 1.3;
+    ctx.globalCompositeOperation = 'lighter';
+    for (let s = 0; s < 4; s++) {
+      const offset = (time * (0.22 + speedNorm * 0.09) + s * 13) % 34;
+      const sx = x - dir * (22 + offset);
+      const sy = y - 6 - s * 5.2 + Math.sin(time * 0.015 + s) * 1.2;
+      const len = 12 + (s % 2) * 8 + speedNorm * 8;
+      ctx.strokeStyle =
+        s === 1
+          ? `rgba(251, 146, 60, ${0.65 * (0.4 + speedNorm * 0.6)})`
+          : s === 2
+            ? `rgba(74, 222, 128, ${0.48 * (0.4 + speedNorm * 0.6)})`
+            : `rgba(226, 232, 240, ${0.38 * (0.4 + speedNorm * 0.6)})`;
+      ctx.lineWidth = s === 1 ? 1.5 : 1.05;
       ctx.beginPath();
       ctx.moveTo(sx, sy);
       ctx.lineTo(sx - dir * len, sy);
@@ -3490,136 +4173,399 @@ function drawMotoMount(
     ctx.restore();
   }
 
+  // Dynamic underbody Kawasaki emerald + fiery exhaust ground bounce light
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const underGlow = ctx.createRadialGradient(x + dir * 2, y - 2, 1, x + dir * 2, y - 2, 22);
+  underGlow.addColorStop(0, `rgba(57, 255, 20, ${moving ? 0.26 + speedNorm * 0.14 : 0.14})`);
+  underGlow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+  ctx.fillStyle = underGlow;
+  ctx.beginPath();
+  ctx.ellipse(x + dir * 2, y - 0.5, 22, 4.5, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  const tailGlowX = x - dir * 23;
+  const firePulse = 0.8 + 0.2 * Math.sin(time * 0.075);
+  const fireGround = ctx.createRadialGradient(tailGlowX, y - 1, 1, tailGlowX, y - 1, 18 * firePulse);
+  fireGround.addColorStop(0, `rgba(251, 146, 60, ${(moving ? 0.34 : 0.16) * firePulse})`);
+  fireGround.addColorStop(1, 'rgba(220, 38, 38, 0)');
+  ctx.fillStyle = fireGround;
+  ctx.beginPath();
+  ctx.ellipse(tailGlowX, y - 0.5, 19, 4.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // Transform into bike local frame (facing +x, grounded at y = 0)
   ctx.translate(Math.round(x), Math.round(y + rumble));
   ctx.scale(dir >= 0 ? 1 : -1, 1);
-  ctx.rotate(wheelieTilt);
+  ctx.rotate(tilt);
 
-  // Rear & Front wheels sitting on ground (y = 0 -> wheel center at -7.2)
-  drawMotoWheel(ctx, -12, -7.2, wheelSpin);
-  drawMotoWheel(ctx, 13, -7.2, wheelSpin);
+  // 1. Rear & Front wide superbike wheels
+  drawMotoWheel(ctx, -14.8, -7.8, 7.8, wheelSpin, speedNorm, true);
+  drawMotoWheel(ctx, 15.6, -7.6, 7.6, wheelSpin, speedNorm, false);
 
-  // Exhaust flame burst
-  const flameScale = moving ? 1.15 + 0.35 * Math.sin(time * 0.06) : 0.45 + 0.15 * Math.sin(time * 0.03);
+  // 2. Multi-layer roaring Kawasaki exhaust afterburner jet
+  const flameLen = moving
+    ? 17 + speedNorm * 16 + Math.sin(time * 0.095) * 4.5
+    : 5.5 + Math.sin(time * 0.045) * 1.8;
+  const flameWave = Math.sin(time * 0.11) * 1.6;
   ctx.save();
-  const flameGrad = ctx.createLinearGradient(-19, -8, -19 - 11 * flameScale, -8);
-  flameGrad.addColorStop(0, '#fef08a');
-  flameGrad.addColorStop(0.45, '#f97316');
-  flameGrad.addColorStop(1, 'rgba(239, 68, 68, 0)');
-  ctx.fillStyle = flameGrad;
+  ctx.translate(-19.5, -12.6);
+  ctx.rotate(0.16);
+  ctx.globalCompositeOperation = 'lighter';
+
+  // Radial nozzle bloom
+  const nozzleBloom = ctx.createRadialGradient(0, 0, 0.5, 0, 0, moving ? 10 : 5);
+  nozzleBloom.addColorStop(0, 'rgba(255, 251, 220, 0.9)');
+  nozzleBloom.addColorStop(0.45, 'rgba(249, 115, 22, 0.55)');
+  nozzleBloom.addColorStop(1, 'rgba(220, 38, 38, 0)');
+  ctx.fillStyle = nozzleBloom;
   ctx.beginPath();
-  ctx.moveTo(-18.5, -9.8);
-  ctx.lineTo(-19 - 11 * flameScale, -8.3);
-  ctx.lineTo(-18.5, -6.4);
+  ctx.arc(0, 0, moving ? 10 : 5, 0, Math.PI * 2);
+  ctx.fill();
+
+  // Outer crimson flame plume
+  ctx.fillStyle = 'rgba(220, 38, 38, 0.85)';
+  ctx.beginPath();
+  ctx.moveTo(0, -3.2);
+  ctx.lineTo(-flameLen * 0.55, -2.6 + flameWave * 0.5);
+  ctx.lineTo(-flameLen * 1.12, flameWave);
+  ctx.lineTo(-flameLen * 0.58, 2.5 + flameWave * 0.4);
+  ctx.lineTo(0, 2.8);
+  ctx.closePath();
+  ctx.fill();
+
+  // Mid blazing orange jet
+  const midGrad = ctx.createLinearGradient(0, 0, -flameLen * 0.92, 0);
+  midGrad.addColorStop(0, '#fef08a');
+  midGrad.addColorStop(0.42, '#f97316');
+  midGrad.addColorStop(1, 'rgba(239, 68, 68, 0)');
+  ctx.fillStyle = midGrad;
+  ctx.beginPath();
+  ctx.moveTo(0, -2.4);
+  ctx.lineTo(-flameLen * 0.92, flameWave * 0.65);
+  ctx.lineTo(0, 2.2);
+  ctx.closePath();
+  ctx.fill();
+
+  // Inner bright incandescent white-gold supersonic Mach core
+  ctx.fillStyle = speedNorm > 0.72 && Math.sin(time * 0.08) > 0.3 ? '#86efac' : '#fffbeb';
+  ctx.beginPath();
+  ctx.moveTo(0, -1.5);
+  ctx.lineTo(-flameLen * 0.46, flameWave * 0.25);
+  ctx.lineTo(0, 1.4);
   ctx.closePath();
   ctx.fill();
   ctx.restore();
 
-  // Metallic rear swingarm & chrome exhaust pipe
-  ctx.fillStyle = '#64748b';
-  ctx.fillRect(-12, -8.8, 12, 2.4);
-  ctx.fillStyle = '#cbd5e1';
+  // 3. Dark forged single-sided rear swingarm & gold mono-shock spring
+  ctx.strokeStyle = '#334155';
+  ctx.lineWidth = 3.1;
+  ctx.lineCap = 'round';
   ctx.beginPath();
-  ctx.moveTo(-18.5, -9.5);
-  ctx.lineTo(-5, -8.5);
-  ctx.lineTo(-5, -6.2);
-  ctx.lineTo(-18.5, -6.6);
-  ctx.closePath();
-  ctx.fill();
-  ctx.fillStyle = '#334155';
-  ctx.fillRect(-19, -9.4, 2, 2.8);
-
-  // Engine block & frame core
-  ctx.fillStyle = '#1e293b';
+  ctx.moveTo(-14.8, -7.8);
+  ctx.lineTo(-4.8, -9.8);
+  ctx.stroke();
+  ctx.strokeStyle = '#475569';
+  ctx.lineWidth = 1.0;
   ctx.beginPath();
-  ctx.roundRect(-6, -13.5, 13, 7.2, 2);
-  ctx.fill();
-  ctx.fillStyle = '#475569';
-  ctx.fillRect(-4, -12.2, 8, 2);
-  ctx.fillStyle = '#f59e0b';
-  ctx.fillRect(-1, -10, 3, 2);
-
-  // Gold inverted front fork
+  ctx.moveTo(-13.8, -8.3);
+  ctx.lineTo(-6.2, -9.8);
+  ctx.stroke();
+  // Rear coil shock
   ctx.strokeStyle = '#eab308';
-  ctx.lineWidth = 2.6;
+  ctx.lineWidth = 1.8;
   ctx.beginPath();
-  ctx.moveTo(13, -7.2);
-  ctx.lineTo(7.5, -19.5);
-  ctx.stroke();
-  ctx.strokeStyle = '#fef08a';
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.moveTo(12.2, -7.8);
-  ctx.lineTo(8.2, -16.8);
+  ctx.moveTo(-6.5, -10.2);
+  ctx.lineTo(-9.2, -14.5);
   ctx.stroke();
 
-  // Sportbike tail, saddle & crimson-gold fairing body
-  ctx.fillStyle = '#b91c1c';
-  ctx.beginPath();
-  ctx.moveTo(-17, -14.5);
-  ctx.lineTo(-7, -13.5);
-  ctx.lineTo(-3, -10.5);
-  ctx.lineTo(9, -11);
-  ctx.lineTo(15.5, -15.5);
-  ctx.lineTo(10.5, -19.2);
-  ctx.lineTo(2, -18.5);
-  ctx.lineTo(-8, -14.5);
-  ctx.closePath();
-  ctx.fill();
-
-  // Bright red upper fairing + gold racing stripe
-  ctx.fillStyle = '#ef4444';
-  ctx.beginPath();
-  ctx.moveTo(0, -17.8);
-  ctx.lineTo(10.8, -19.2);
-  ctx.lineTo(15.5, -15.5);
-  ctx.lineTo(6.5, -14.8);
-  ctx.closePath();
-  ctx.fill();
-
-  ctx.strokeStyle = '#facc15';
-  ctx.lineWidth = 1.2;
-  ctx.beginPath();
-  ctx.moveTo(-14, -14.2);
-  ctx.lineTo(3, -15.4);
-  ctx.lineTo(13, -16.5);
-  ctx.stroke();
-
-  // Black leather saddle
+  // 4. Supercharged Inline-4 engine core & belly pan
   ctx.fillStyle = '#0f172a';
   ctx.beginPath();
-  ctx.moveTo(-9.5, -14.8);
-  ctx.lineTo(1.5, -15.8);
-  ctx.lineTo(0.5, -13.2);
-  ctx.lineTo(-8.5, -13.2);
+  ctx.moveTo(-5.8, -14.5);
+  ctx.lineTo(6.8, -14.5);
+  ctx.lineTo(8.5, -6.2);
+  ctx.lineTo(-2.5, -5.8);
+  ctx.lineTo(-6.5, -9.8);
   ctx.closePath();
   ctx.fill();
 
-  // Tinted windscreen
-  ctx.fillStyle = 'rgba(125, 211, 252, 0.72)';
+  // Metallic cylinder fins & brushed titanium housing
+  ctx.fillStyle = '#334155';
   ctx.beginPath();
-  ctx.moveTo(8, -19);
-  ctx.lineTo(12.2, -22.2);
-  ctx.lineTo(13.5, -18.5);
+  ctx.roundRect(-3.6, -13.1, 9.2, 5.2, 1.5);
+  ctx.fill();
+  ctx.fillStyle = '#64748b';
+  ctx.fillRect(-2.6, -12.3, 7.2, 1.1);
+  ctx.fillRect(-2.6, -10.5, 6.2, 1.0);
+  // Copper/gold supercharger impeller accent
+  ctx.fillStyle = '#f59e0b';
+  ctx.beginPath();
+  ctx.arc(1.2, -9.6, 1.45, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.fillStyle = '#fef3c7';
+  ctx.beginPath();
+  ctx.arc(1.0, -9.8, 0.55, 0, Math.PI * 2);
+  ctx.fill();
+
+  // 5. Heat-blued titanium exhaust header curving into angled carbon Akrapovič muffler
+  ctx.strokeStyle = '#94a3b8';
+  ctx.lineWidth = 2.0;
+  ctx.lineCap = 'round';
+  ctx.beginPath();
+  ctx.moveTo(6.6, -7.2);
+  ctx.lineTo(1.2, -6.0);
+  ctx.lineTo(-5.6, -6.2);
+  ctx.stroke();
+  // Orange-hot collector tint + titanium blue/purple midpipe
+  ctx.strokeStyle = moving ? '#fb923c' : '#a855f7';
+  ctx.lineWidth = 2.1;
+  ctx.beginPath();
+  ctx.moveTo(-5.6, -6.2);
+  ctx.lineTo(-10.8, -8.2);
+  ctx.stroke();
+  ctx.strokeStyle = '#c084fc';
+  ctx.lineWidth = 1.9;
+  ctx.beginPath();
+  ctx.moveTo(-10.8, -8.2);
+  ctx.lineTo(-13.4, -10.1);
+  ctx.stroke();
+
+  // Angled carbon-fiber muffler canister
+  ctx.save();
+  ctx.translate(-16.4, -11.3);
+  ctx.rotate(0.24);
+  ctx.fillStyle = '#111827';
+  ctx.strokeStyle = '#475569';
+  ctx.lineWidth = 0.7;
+  ctx.beginPath();
+  ctx.roundRect(-4.0, -2.0, 9.2, 4.1, 1.0);
+  ctx.fill();
+  ctx.stroke();
+  // Titanium clamp band & sleek highlight
+  ctx.fillStyle = '#94a3b8';
+  ctx.fillRect(2.2, -2.0, 1.2, 4.1);
+  ctx.fillStyle = '#334155';
+  ctx.fillRect(-3.0, -1.2, 4.8, 0.9);
+  // Glowing molten-hot exhaust exit bore
+  ctx.fillStyle = moving ? '#fef08a' : '#f97316';
+  ctx.beginPath();
+  ctx.ellipse(-3.8, 0.05, 0.9, 1.55, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // 6. Inverted Gold Öhlins Front Fork
+  ctx.strokeStyle = '#ca8a04';
+  ctx.lineWidth = 2.8;
+  ctx.beginPath();
+  ctx.moveTo(15.4, -7.6);
+  ctx.lineTo(10.0, -19.8);
+  ctx.stroke();
+  ctx.strokeStyle = '#fef08a';
+  ctx.lineWidth = 0.95;
+  ctx.beginPath();
+  ctx.moveTo(14.5, -8.4);
+  ctx.lineTo(10.1, -18.4);
+  ctx.stroke();
+  // Fork lower axle shoe
+  ctx.fillStyle = '#1e293b';
+  ctx.fillRect(14.0, -8.8, 2.8, 2.6);
+
+  // 7. Iconic Kawasaki Ninja H2R Neon Lime Green Trellis Frame!
+  ctx.strokeStyle = '#16a34a';
+  ctx.lineWidth = 1.9;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.beginPath();
+  ctx.moveTo(-4.8, -13.6);
+  ctx.lineTo(2.4, -17.0);
+  ctx.lineTo(8.8, -15.4);
+  ctx.moveTo(-4.6, -13.2);
+  ctx.lineTo(3.4, -12.8);
+  ctx.lineTo(8.8, -15.4);
+  ctx.moveTo(-0.8, -15.5);
+  ctx.lineTo(3.4, -12.8);
+  ctx.moveTo(2.4, -17.0);
+  ctx.lineTo(5.6, -13.9);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#4ade80';
+  ctx.lineWidth = 0.95;
+  ctx.beginPath();
+  ctx.moveTo(-4.8, -13.6);
+  ctx.lineTo(2.4, -17.0);
+  ctx.lineTo(8.8, -15.4);
+  ctx.moveTo(-0.8, -15.5);
+  ctx.lineTo(3.4, -12.8);
+  ctx.stroke();
+
+  // 8. Razor-Sharp Upswept Wasp Tail & Glowing Crimson LED Slits
+  ctx.fillStyle = '#0b1118';
+  ctx.beginPath();
+  ctx.moveTo(-21.6, -18.9);
+  ctx.lineTo(-11.0, -16.2);
+  ctx.lineTo(-7.2, -13.4);
+  ctx.lineTo(-15.5, -14.8);
   ctx.closePath();
   ctx.fill();
 
-  // Headlight & warm forward beam cone
-  ctx.fillStyle = '#fef08a';
+  ctx.fillStyle = '#22c55e';
   ctx.beginPath();
-  ctx.arc(14.6, -16, 2, 0, Math.PI * 2);
-  ctx.fill();
-
-  const beamGrad = ctx.createLinearGradient(15, -16, 42, -13);
-  beamGrad.addColorStop(0, 'rgba(254, 240, 138, 0.42)');
-  beamGrad.addColorStop(1, 'rgba(254, 240, 138, 0)');
-  ctx.fillStyle = beamGrad;
-  ctx.beginPath();
-  ctx.moveTo(15, -17.5);
-  ctx.lineTo(42, -22);
-  ctx.lineTo(42, -8);
-  ctx.lineTo(15, -14.5);
+  ctx.moveTo(-21.8, -19.6);
+  ctx.lineTo(-10.2, -16.6);
+  ctx.lineTo(-11.2, -15.2);
+  ctx.lineTo(-20.4, -17.9);
   ctx.closePath();
   ctx.fill();
+  ctx.strokeStyle = '#86efac';
+  ctx.lineWidth = 0.7;
+  ctx.beginPath();
+  ctx.moveTo(-21.5, -19.5);
+  ctx.lineTo(-10.8, -16.7);
+  ctx.stroke();
+
+  // Dual crimson LED tail light + rear brake glow
+  ctx.fillStyle = '#ff1e42';
+  ctx.beginPath();
+  ctx.moveTo(-22.2, -19.1);
+  ctx.lineTo(-19.5, -18.5);
+  ctx.lineTo(-19.8, -17.4);
+  ctx.lineTo(-22.0, -18.1);
+  ctx.closePath();
+  ctx.fill();
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  const tailLedGlow = ctx.createRadialGradient(-21.4, -18.3, 0.4, -21.4, -18.3, 5.8);
+  tailLedGlow.addColorStop(0, 'rgba(255, 45, 85, 0.72)');
+  tailLedGlow.addColorStop(1, 'rgba(255, 0, 40, 0)');
+  ctx.fillStyle = tailLedGlow;
+  ctx.beginPath();
+  ctx.arc(-21.4, -18.3, 5.8, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  // 9. Sculpted Obsidian Carbon Fuel Tank, Front Fairing & Belly Pan
+  // Lower carbon fairing body
+  ctx.fillStyle = '#090e14';
+  ctx.beginPath();
+  ctx.moveTo(-3.2, -15.2);
+  ctx.lineTo(3.2, -20.8);
+  ctx.lineTo(12.2, -19.9);
+  ctx.lineTo(20.6, -15.8);
+  ctx.lineTo(17.8, -13.0);
+  ctx.lineTo(9.8, -6.2);
+  ctx.lineTo(4.0, -6.2);
+  ctx.lineTo(4.5, -13.5);
+  ctx.closePath();
+  ctx.fill();
+
+  // Glossy Kawasaki Racing Green upper cowl & razor slash livery
+  const limeGrad = ctx.createLinearGradient(2, -21, 20, -12);
+  limeGrad.addColorStop(0, '#16a34a');
+  limeGrad.addColorStop(0.55, '#22c55e');
+  limeGrad.addColorStop(1, '#39ff14');
+  ctx.fillStyle = limeGrad;
+  ctx.beginPath();
+  ctx.moveTo(0.8, -19.0);
+  ctx.lineTo(3.6, -20.8);
+  ctx.lineTo(12.2, -19.9);
+  ctx.lineTo(20.6, -15.8);
+  ctx.lineTo(16.0, -14.2);
+  ctx.lineTo(7.4, -16.6);
+  ctx.closePath();
+  ctx.fill();
+
+  // Secondary lower fairing Kawasaki lime claw
+  ctx.fillStyle = '#16a34a';
+  ctx.beginPath();
+  ctx.moveTo(5.8, -15.8);
+  ctx.lineTo(14.5, -12.6);
+  ctx.lineTo(10.0, -6.8);
+  ctx.lineTo(5.2, -9.8);
+  ctx.closePath();
+  ctx.fill();
+
+  // Aggressive side gill vents (dark carbon slots)
+  ctx.strokeStyle = '#05080c';
+  ctx.lineWidth = 1.1;
+  ctx.beginPath();
+  ctx.moveTo(8.8, -13.5);
+  ctx.lineTo(11.6, -12.2);
+  ctx.moveTo(7.8, -11.8);
+  ctx.lineTo(10.5, -10.5);
+  ctx.stroke();
+
+  // Crisp metallic neon green highlight pin-stripes
+  ctx.strokeStyle = '#86efac';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(3.0, -20.4);
+  ctx.lineTo(11.8, -19.6);
+  ctx.lineTo(19.6, -15.8);
+  ctx.stroke();
+
+  ctx.strokeStyle = '#39ff14';
+  ctx.lineWidth = 0.75;
+  ctx.beginPath();
+  ctx.moveTo(4.4, -7.2);
+  ctx.lineTo(9.8, -6.8);
+  ctx.lineTo(14.0, -12.2);
+  ctx.stroke();
+
+  // White tiny racing accent slash on tank flank
+  ctx.strokeStyle = 'rgba(240, 253, 244, 0.8)';
+  ctx.lineWidth = 0.7;
+  ctx.beginPath();
+  ctx.moveTo(4.2, -18.2);
+  ctx.lineTo(9.2, -18.6);
+  ctx.stroke();
+
+  // 10. Sculpted Black Leather Racing Saddle
+  ctx.fillStyle = '#0a0f16';
+  ctx.beginPath();
+  ctx.moveTo(-11.4, -15.6);
+  ctx.lineTo(0.8, -16.8);
+  ctx.lineTo(0.2, -13.8);
+  ctx.lineTo(-9.8, -13.6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#334155';
+  ctx.lineWidth = 0.65;
+  ctx.beginPath();
+  ctx.moveTo(-10.2, -15.3);
+  ctx.lineTo(-0.4, -16.4);
+  ctx.stroke();
+
+  // 11. Smoked Double-Bubble Racing Windscreen
+  ctx.fillStyle = 'rgba(12, 74, 110, 0.86)';
+  ctx.beginPath();
+  ctx.moveTo(10.0, -19.7);
+  ctx.lineTo(14.8, -24.2);
+  ctx.lineTo(16.6, -19.0);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#7dd3fc';
+  ctx.lineWidth = 0.9;
+  ctx.beginPath();
+  ctx.moveTo(10.5, -19.8);
+  ctx.lineTo(14.7, -23.9);
+  ctx.stroke();
+
+  // 12. Sleek smoked track-spec headlight housing (lights off)
+  ctx.fillStyle = '#0b1220';
+  ctx.beginPath();
+  ctx.moveTo(16.8, -17.2);
+  ctx.lineTo(20.6, -15.9);
+  ctx.lineTo(17.6, -14.8);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#334155';
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.moveTo(16.7, -17.3);
+  ctx.lineTo(20.5, -15.9);
+  ctx.stroke();
 
   ctx.restore();
 }
@@ -3636,9 +4582,7 @@ function drawMotoForeground(
   isStealthed: boolean,
   isSelf: boolean,
 ): void {
-  const moving = state === 'run' || Math.abs(vx) > 25;
-  const wheelieTilt = vy < -45 ? -0.14 : moving ? -0.045 : 0;
-  const rumble = Math.sin(time * (moving ? 0.055 : 0.025)) * (moving ? 0.55 : 0.25);
+  const { tilt, rumble } = getMotoKinematics(vx, vy, state, time);
 
   ctx.save();
   if (isStealthed) {
@@ -3646,26 +4590,61 @@ function drawMotoForeground(
   }
   ctx.translate(Math.round(x), Math.round(y + rumble));
   ctx.scale(dir >= 0 ? 1 : -1, 1);
-  ctx.rotate(wheelieTilt);
+  ctx.rotate(tilt);
 
-  // Foreground handlebar grip & fairing lip overlapping rider's front side
-  ctx.strokeStyle = '#e2e8f0';
-  ctx.lineWidth = 2;
+  // Foreground clip-on handlebar grip + neon lime bar-end slider
+  ctx.strokeStyle = '#cbd5e1';
+  ctx.lineWidth = 2.0;
+  ctx.lineCap = 'round';
   ctx.beginPath();
-  ctx.moveTo(7.5, -19.5);
-  ctx.lineTo(5, -21.2);
+  ctx.moveTo(10.0, -19.8);
+  ctx.lineTo(6.8, -21.6);
   ctx.stroke();
-  ctx.fillStyle = '#ef4444';
+  ctx.fillStyle = '#39ff14';
   ctx.beginPath();
-  ctx.arc(4.6, -21.4, 1.5, 0, Math.PI * 2);
+  ctx.arc(6.3, -21.8, 1.35, 0, Math.PI * 2);
   ctx.fill();
 
-  // Front mudguard accent
-  ctx.strokeStyle = '#dc2626';
-  ctx.lineWidth = 2;
+  // Signature Kawasaki H2R Carbon + Lime aerodynamic downforce winglet!
+  ctx.fillStyle = '#0f172a';
   ctx.beginPath();
-  ctx.arc(13, -7.2, 8.2, -Math.PI * 0.85, -Math.PI * 0.22);
+  ctx.moveTo(13.8, -16.6);
+  ctx.lineTo(19.6, -18.0);
+  ctx.lineTo(19.1, -16.5);
+  ctx.lineTo(14.0, -15.6);
+  ctx.closePath();
+  ctx.fill();
+  ctx.strokeStyle = '#39ff14';
+  ctx.lineWidth = 0.85;
+  ctx.beginPath();
+  ctx.moveTo(14.0, -16.6);
+  ctx.lineTo(19.4, -17.9);
   ctx.stroke();
+
+  // Sharp front carbon + lime mudguard hugging the front tire
+  ctx.strokeStyle = '#111827';
+  ctx.lineWidth = 2.6;
+  ctx.beginPath();
+  ctx.arc(15.6, -7.6, 8.6, -Math.PI * 0.86, -Math.PI * 0.26);
+  ctx.stroke();
+  ctx.strokeStyle = '#22c55e';
+  ctx.lineWidth = 1.15;
+  ctx.beginPath();
+  ctx.arc(15.6, -7.6, 9.2, -Math.PI * 0.82, -Math.PI * 0.32);
+  ctx.stroke();
+
+  // Red Brembo radial brake caliper on front fork
+  ctx.fillStyle = '#ef4444';
+  ctx.beginPath();
+  ctx.roundRect(11.3, -10.1, 2.4, 3.1, 0.6);
+  ctx.fill();
+  ctx.fillStyle = '#fca5a5';
+  ctx.fillRect(11.7, -9.5, 0.9, 0.8);
+
+  // Subtle rear red Brembo caliper on swingarm
+  ctx.fillStyle = '#ef4444';
+  ctx.fillRect(-13.4, -10.4, 1.9, 2.0);
+
   ctx.restore();
 }
 
@@ -3717,7 +4696,7 @@ function drawAuthenticPlayer(
   const hasShield = Boolean(!isDead && pl.shieldUntil && pl.shieldUntil > nowEpoch);
   const hasClone = Boolean(!isDead && pl.cloneUntil && pl.cloneUntil > nowEpoch);
   const isMounted = Boolean(!isDead && pl.mountTemplateId != null);
-  const charY = isMounted ? y - 9 : y;
+  const charY = isMounted ? y - 10 : y;
 
   // Buff aura (uses real server epoch time so expired buffs stop glowing cleanly)
   if (pl.buffActiveUntil > nowEpoch && !isDead) {
@@ -3855,9 +4834,25 @@ function drawAuthenticPlayer(
     if (isStealthed) {
       ctx.globalAlpha = isSelf ? 0.52 : 0.22;
     }
-    const riderX = isMounted ? Math.round(x - renderDir * 2) : x;
-    const riderRumble = isMounted ? Math.sin(time * (pl.state === 'run' ? 0.055 : 0.025)) * 0.45 : 0;
-    drawPartAssembly(ctx, riderX, charY + riderRumble, renderDir, cf, headPartId, bodyPartId, legPartId, weaponPartId, pl.weaponUpgrade, time, activeBossAura, maskIconId);
+    const { moving: motoMoving, speedNorm: motoSpeedNorm } = getMotoKinematics(pl.vx, pl.vy, pl.state, time);
+    const riderX = isMounted ? Math.round(x - renderDir * (motoMoving ? 4.2 + motoSpeedNorm * 0.8 : 4)) : x;
+    const riderRumble = isMounted ? Math.sin(time * (motoMoving ? 0.068 : 0.028)) * (motoMoving ? 0.52 : 0.22) : 0;
+    drawPartAssembly(
+      ctx,
+      riderX,
+      charY + riderRumble,
+      renderDir,
+      cf,
+      headPartId,
+      bodyPartId,
+      legPartId,
+      weaponPartId,
+      pl.weaponUpgrade,
+      time,
+      activeBossAura,
+      maskIconId,
+      isMounted,
+    );
   }
   ctx.restore();
 
@@ -3888,7 +4883,7 @@ function drawAuthenticPlayer(
       : activeBossAura === 'gold'
         ? 'rgba(56, 38, 6, 0.85)'
         : 'rgba(18, 12, 8, 0.76)';
-  const tagY = isMounted ? y - 57 : y - 49;
+  const tagY = isMounted ? y - 59 : y - 49;
   drawTag(ctx, x, tagY, pl.name, nameColor, nameBg, 5.8);
   if (!isSelf) {
     const pct = Math.max(0, Math.min(1, pl.hp / Math.max(1, pl.maxHp)));
