@@ -1849,14 +1849,14 @@ export const HIDDEN_MOTO_QUEST = {
   targetLabel: 'Hạ quái Lv.15+ thu thập Lõi Động Cơ Cổ',
   locationHint: 'Rừng Mishima, Nghĩa địa Izuko, Hang Đá hoặc vùng Lv.15+',
   storyText:
-    'Bản vẽ cổ của Thợ rèn Kenshinto cần 15 Lõi Động Cơ Cổ từ quái vật cấp 15 trở lên để chế tạo chiếc Xe Moto Hỏa Ảnh độc nhất.',
+    'Bản vẽ cổ của Thợ rèn Kenshinto cần 15 Lõi Động Cơ Cổ từ quái vật cấp 15 trở lên để chế tạo siêu mô tô Kawasaki H2R Hỏa Long phun lửa độc nhất.',
   npcId: 6,
   npcName: 'Kenshinto',
   npcMapId: 10,
   target: HIDDEN_MOTO_TARGET,
   rewardYen: 25000,
   rewardExp: 30000,
-  rewardItemName: 'Xe Moto Hỏa Ảnh',
+  rewardItemName: 'Kawasaki H2R Hỏa Long',
 } as const;
 
 export function getHiddenMotoState(completedIds: readonly number[]): HiddenMotoState {

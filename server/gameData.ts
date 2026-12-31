@@ -72,9 +72,9 @@ if (!raw.items[String(MOTO_ITEM_ID)]) {
     id: MOTO_ITEM_ID,
     type: 12,
     gender: 2,
-    name: 'Xe Moto Hỏa Ảnh',
+    name: 'Kawasaki H2R Hỏa Long',
     description:
-      'Chiến xa cơ giới hai bánh bí truyền từ bản vẽ cổ của Thợ rèn Kenshinto. Trang bị vào ô Xe để cưỡi và bứt phá tốc độ di chuyển.',
+      'Siêu mô tô Kawasaki H2R khung thép xanh lục bảo, dàn áo carbon sắc lẹm và ống xả titan phun vệt lửa rực cháy khi bứt tốc. Trang bị vào ô Xe để cưỡi.',
     level: 15,
     iconId: 9001,
     part: -1,
